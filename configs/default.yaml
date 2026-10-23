@@ -1,0 +1,19 @@
+﻿seed: null
+n_steps: 30
+horizon_days: 30
+s0: 100
+strike: 100
+heston:
+  alpha: 1
+  b: 0.04
+  rho: -0.7
+  sigma: 2
+  v0: 0.04
+# TODO: decide path counts before training.
+n_train_paths: TODO
+n_val_paths: TODO
+n_test_paths: TODO
+batch_size: 256
+lr: 0.005
+cost_eps: 0.0
+cvar_alpha: 0.5
