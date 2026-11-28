@@ -11,3 +11,8 @@ dist/
 results/*
 !results/.gitkeep
 checkpoints/
+.pytest_tmp/
+.pytest_cache/
+__pycache__/
+*.py[cod]
+.venv/
