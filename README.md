@@ -28,8 +28,8 @@ Run the smoke test with `pytest`.
 
 - `src/deephedge/`: package modules, organized by future project role
 - `configs/`: YAML configuration, including `default.yaml`
-- `tests/`: smoke test
-- `scripts/`: command-line scripts (currently empty)
+- `tests/`: simulator, payoff, accounting, risk, strategy, and benchmark tests
+- `scripts/`: numerical price and benchmark reports
 - `results/`: generated outputs; ignored by Git except `.gitkeep`
 - `checkpoints/`: model checkpoints; ignored by Git
 - `notebooks/`: exploratory notebooks (currently empty)
@@ -37,4 +37,4 @@ Run the smoke test with `pytest`.
 
 ## Status
 
-Nothing is implemented yet. The package modules contain role descriptions only; no simulator, benchmark, network, loss, or finance/ML logic is present.
+Implemented: Black–Scholes and Heston path simulators, European call and call-spread payoffs, terminal P&L accounting, risk objectives, strategy networks, exact Heston call pricing, conventional delta utilities, and finite-sample training with checkpointing. Direct characteristic-function Heston Greeks are present, but accuracy validation currently fails at short maturities and low variances; no Heston hedge experiments are claimed. The Black–Scholes training script is an experiment harness, not a paper replication claim.

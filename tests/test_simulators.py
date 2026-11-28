@@ -96,6 +96,28 @@ def test_integral_rule_trapezoid_is_supported():
     assert np.isfinite(result["S"]).all()
 
 
+def test_heston_substeps_sample_fine_grid_and_return_trading_dates():
+    params = dict(
+        n_paths=128, T=30 / 365, s0=100.0, v0=0.04, alpha=1.0,
+        b=0.04, rho=-0.7, sigma=2.0, integral_rule="trapezoid",
+    )
+    coarse = simulate_heston(n_steps=3, n_substeps=2, rng=np.random.default_rng(81), **params)
+    fine = simulate_heston(n_steps=6, n_substeps=1, rng=np.random.default_rng(81), **params)
+    np.testing.assert_array_equal(coarse["S"], fine["S"][:, ::2, :])
+    np.testing.assert_array_equal(coarse["V"], fine["V"][:, ::2])
+
+
+def test_heston_default_and_explicit_single_substep_are_identical():
+    params = dict(
+        n_paths=64, n_steps=7, T=30 / 365, s0=100.0, v0=0.04,
+        alpha=1.0, b=0.04, rho=-0.7, sigma=2.0,
+    )
+    default = simulate_heston(rng=np.random.default_rng(6), **params)
+    explicit = simulate_heston(rng=np.random.default_rng(6), n_substeps=1, **params)
+    np.testing.assert_array_equal(default["S"], explicit["S"])
+    np.testing.assert_array_equal(default["V"], explicit["V"])
+
+
 def test_random_streams_are_reproducible_and_distinct():
     sequences = {
         name: make_rng(1234, name).standard_normal(100)

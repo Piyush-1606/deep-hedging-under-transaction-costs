@@ -1,0 +1,19 @@
+warning: in the working copy of 'README.md', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'pyproject.toml', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'scripts/check_heston_price.py', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/deephedge/evaluate.py', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/deephedge/models/strategy.py', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/deephedge/simulators/heston.py', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/deephedge/train.py', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/deephedge/utils/config.py', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'tests/test_simulators.py', LF will be replaced by CRLF the next time Git touches it
+ README.md                          |   6 [32m+[m[31m-[m
+ pyproject.toml                     |   3 [32m+[m
+ scripts/check_heston_price.py      |  93 [32m++++++++++[m[31m------[m
+ src/deephedge/evaluate.py          |  82 [32m+++++++++++++[m[31m-[m
+ src/deephedge/models/strategy.py   | 101 [32m++++++++++++++++[m[31m-[m
+ src/deephedge/simulators/heston.py |  25 [32m+++[m[31m--[m
+ src/deephedge/train.py             | 214 [32m++++++++++++++++++++++++++++++++++++[m[31m-[m
+ src/deephedge/utils/config.py      |  17 [32m++[m[31m-[m
+ tests/test_simulators.py           |  22 [32m++++[m
+ 9 files changed, 516 insertions(+), 47 deletions(-)

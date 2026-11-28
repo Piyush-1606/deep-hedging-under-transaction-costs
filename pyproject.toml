@@ -12,3 +12,6 @@ dependencies = ["numpy", "scipy", "pandas", "torch", "matplotlib", "pyyaml"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.pytest.ini_options]
+markers = ["slow: numerical reference or convergence validation"]
