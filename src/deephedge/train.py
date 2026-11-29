@@ -58,17 +58,46 @@ def _objective(pnl: torch.Tensor, risk: str, *, w=None, alpha=.5, lam=1.):
     raise ValueError("cfg.risk must be 'cvar', 'entropic', or 'mse'")
 
 
+def position_turnover_penalties(S: torch.Tensor, delta: torch.Tensor, scale=None):
+    """Dimensionless mean-square holding and trade penalties.
+
+    ``position = mean((delta / scale)**2)`` and ``turnover =
+    mean(((delta_k-delta_{k-1}) / scale)**2)`` with delta_-1=0. The fixed
+    per-instrument ``scale`` only sets units; each configurable weight has
+    currency-squared units so the terms can be added to MSE. No cap is applied.
+    """
+    if S.ndim!=3 or delta.ndim!=3 or S.shape!=(delta.shape[0],delta.shape[1]+1,delta.shape[2]):
+        raise ValueError("S and delta must have aligned [N,n+1,d] and [N,n,d] shapes")
+    if scale is None:
+        scale=torch.ones(delta.shape[-1],device=delta.device,dtype=delta.dtype)
+    scale=torch.as_tensor(scale,device=delta.device,dtype=delta.dtype)
+    if scale.ndim==0:scale=scale.expand(delta.shape[-1])
+    if scale.shape!=(delta.shape[-1],) or not torch.isfinite(scale).all() or bool((scale<=0).any()):
+        raise ValueError("regularization_scale must be positive finite scalar or [d]")
+    previous=torch.cat((torch.zeros_like(delta[:,:1]),delta[:,:-1]),dim=1)
+    return {"position":(delta/scale).square().mean(),
+            "turnover":((delta-previous)/scale).square().mean()}
+
+
+def _regularized_objective(pnl, delta, S, risk, cfg, w=None):
+    base=_objective(pnl,risk,w=w,alpha=float(cfg.get("cvar_alpha",.5)),
+                    lam=float(cfg.get("lam",cfg.get("lambda",1.))))
+    position_weight=float(cfg.get("position_reg",0.));turnover_weight=float(cfg.get("turnover_reg",0.))
+    if position_weight<0 or turnover_weight<0:
+        raise ValueError("regularization weights must be nonnegative")
+    terms=position_turnover_penalties(S,delta,cfg.get("regularization_scale"))
+    return base+position_weight*terms["position"]+turnover_weight*terms["turnover"],base,terms
+
+
 @torch.no_grad()
 def validation_objective(model, S, features, Z, cfg, w=None) -> float:
     """Evaluate full-pool objective without changing parameters or BN stats."""
     was_training = model.training
     model.eval()
-    pnl = _pnl(model, S, features, Z, 0.0 if cfg["risk"] in ("cvar", "entropic")
-               else cfg.get("p0", 0.0), cfg.get("cost_eps", 0.0))
-    objective = _objective(
-        pnl, cfg["risk"], w=w, alpha=float(cfg.get("cvar_alpha", .5)),
-        lam=float(cfg.get("lam", cfg.get("lambda", 1.0))),
-    )
+    delta=model(features)
+    pnl=terminal_pnl_breakdown(S,delta,Z,0.0 if cfg["risk"] in ("cvar","entropic")
+               else cfg.get("p0",0.0),cfg.get("cost_eps",0.0))["pnl"]
+    objective,_,_=_regularized_objective(pnl,delta,S,cfg["risk"],cfg,w)
     model.train(was_training)
     return float(objective.item())
 
@@ -79,6 +108,51 @@ def load_checkpoint(path: str | Path, model: nn.Module, *, map_location="cpu"):
     model.load_state_dict(payload["model_state_dict"])
     model.eval()
     return payload
+
+
+@torch.no_grad()
+def calibrate_batchnorm(model: nn.Module, features: torch.Tensor) -> dict[str, float] | None:
+    """Recompute BN running moments from the complete training feature pool.
+
+    Training data only is used. Stale exponential averages are reset and a
+    single full-pool forward writes the current network's running moments.
+    The returned values summarize absolute changes from the prior moments.
+    """
+    layers=[m for m in model.modules() if isinstance(m,nn.BatchNorm1d)]
+    if not layers: return None
+    old_mode=model.training; old_momenta=[m.momentum for m in layers]
+    old_means=[m.running_mean.detach().clone() for m in layers]
+    old_vars=[m.running_var.detach().clone() for m in layers]
+    for layer in layers:
+        layer.reset_running_stats(); layer.momentum=1.0
+    model.train(); model(features)
+    mean_drift=torch.cat([(m.running_mean-a).abs().reshape(-1) for m,a in zip(layers,old_means)])
+    var_drift=torch.cat([(m.running_var-a).abs().reshape(-1) for m,a in zip(layers,old_vars)])
+    for layer,momentum in zip(layers,old_momenta): layer.momentum=momentum
+    model.train(old_mode)
+    return {"mean_abs_drift":float(mean_drift.mean()),"mean_abs_max_drift":float(mean_drift.max()),
+            "var_abs_drift":float(var_drift.mean()),"var_abs_max_drift":float(var_drift.max())}
+
+
+def _running_stat_summary(model: nn.Module) -> dict[str,float] | None:
+    layers=[m for m in model.modules() if isinstance(m,nn.BatchNorm1d)]
+    if not layers:return None
+    var=torch.cat([m.running_var.detach().reshape(-1).cpu() for m in layers])
+    mean=torch.cat([m.running_mean.detach().reshape(-1).cpu() for m in layers])
+    return {"running_var_min":float(var.min()),"running_var_median":float(var.median()),
+            "running_var_max":float(var.max()),"running_mean_abs_max":float(mean.abs().max())}
+
+
+@torch.no_grad()
+def _holding_abs_summary(model: nn.Module, features: torch.Tensor) -> list[dict[str,float]]:
+    was_training=model.training; model.eval(); delta=model(features).detach().abs()
+    result=[]
+    for j in range(delta.shape[-1]):
+        x=delta[...,j].reshape(-1)
+        q=torch.quantile(x,torch.tensor([.5,.95,.99],device=x.device,dtype=x.dtype))
+        result.append({"median":float(q[0]),"p95":float(q[1]),"p99":float(q[2]),"max":float(x.max())})
+    model.train(was_training)
+    return result
 
 
 def train(model, S_train, features_train, Z_train, S_val, features_val, Z_val, cfg):
@@ -95,10 +169,14 @@ def train(model, S_train, features_train, Z_train, S_val, features_val, Z_val, c
     risk = str(cfg["risk"])
     if risk not in {"cvar", "entropic", "mse"}:
         raise ValueError("cfg.risk must be 'cvar', 'entropic', or 'mse'")
+    if (float(cfg.get("position_reg",0.)) or float(cfg.get("turnover_reg",0.))) and risk!="mse":
+        raise ValueError("position/turnover regularization is currently defined only for MSE")
     n_iters = int(cfg["n_iters"]); eval_every = int(cfg["eval_every"])
     batch_size = int(cfg.get("batch_size", 256)); lr = float(cfg.get("lr", .005))
     if n_iters <= 0 or eval_every <= 0 or batch_size < 2 or lr <= 0:
         raise ValueError("n_iters/eval_every/lr must be positive and batch_size at least two")
+    if cfg.get("grad_clip_norm") is not None and float(cfg["grad_clip_norm"])<=0:
+        raise ValueError("grad_clip_norm must be positive")
     if risk == "mse" and "p0" not in cfg:
         raise ValueError("MSE training requires cfg.p0")
     seed = cfg.get("seed")
@@ -124,6 +202,10 @@ def train(model, S_train, features_train, Z_train, S_val, features_val, Z_val, c
     if S_train.shape[0] < 2 or S_val.shape[0] < 1:
         raise ValueError("training needs >=2 paths and validation needs >=1 path")
 
+    calibration_drift = None
+    if bool(cfg.get("calibrate_batchnorm", False)):
+        calibration_drift = calibrate_batchnorm(model, features_train)
+
     w = None
     if risk == "cvar":
         with torch.no_grad():
@@ -143,8 +225,12 @@ def train(model, S_train, features_train, Z_train, S_val, features_val, Z_val, c
     ckpt_dir.mkdir(parents=True, exist_ok=True)
     result_dir.mkdir(parents=True, exist_ok=True)
     history = {"torch_version": torch.__version__, "config": _jsonable(cfg),
-               "train_loss": [], "val_objective": [], "eval_iteration": [],
-               "w": [], "w_grad": [], "wall_time": []}
+               "train_loss": [], "train_base_objective": [], "train_position_penalty": [],
+               "train_turnover_penalty": [], "val_objective": [], "eval_iteration": [],
+               "w": [], "w_grad": [], "grad_norm": [], "grad_norm_after_clip": [],
+               "grad_max_abs": [], "wall_time": [],
+               "batchnorm_running_stats": [], "batchnorm_calibration_drift": [],
+               "val_holding_abs_quantiles": []}
 
     def payload(iteration, best_val):
         return {"iteration": iteration, "best_val_objective": best_val,
@@ -162,6 +248,9 @@ def train(model, S_train, features_train, Z_train, S_val, features_val, Z_val, c
     history["val_objective"].append(baseline)
     history["eval_iteration"].append(0)
     history["w"].append(None if w is None else float(w.detach().cpu()))
+    history["batchnorm_running_stats"].append(_running_stat_summary(model))
+    history["batchnorm_calibration_drift"].append(calibration_drift)
+    history["val_holding_abs_quantiles"].append(_holding_abs_summary(model,features_val))
     best_val = baseline
     best_payload = payload(0, best_val)
     torch.save(best_payload, ckpt_dir / "best.pt")
@@ -172,28 +261,52 @@ def train(model, S_train, features_train, Z_train, S_val, features_val, Z_val, c
         indices = torch.randint(n_train, (min(batch_size, n_train),), generator=generator)
         indices = indices.to(device)
         optimizer.zero_grad(set_to_none=True)
-        pnl = _pnl(model, S_train[indices], features_train[indices], Z_train[indices],
-                   0.0 if risk in ("cvar", "entropic") else cfg["p0"],
-                   float(cfg.get("cost_eps", 0.0)))
+        delta=model(features_train[indices])
+        pnl=terminal_pnl_breakdown(S_train[indices],delta,Z_train[indices],
+                   0.0 if risk in ("cvar","entropic") else cfg["p0"],
+                   float(cfg.get("cost_eps",0.0)))["pnl"]
         # For entropic risk, log of a minibatch mean is biased for the log of
         # the full-pool mean; validation below always evaluates the full pool.
-        obj = _objective(pnl, risk, w=w, alpha=float(cfg.get("cvar_alpha", .5)),
-                         lam=float(cfg.get("lam", cfg.get("lambda", 1.0))))
+        obj,base_obj,reg_terms=_regularized_objective(pnl,delta,S_train[indices],risk,cfg,w)
         if not torch.isfinite(obj):
             raise FloatingPointError(f"non-finite training objective at iteration {iteration}")
         obj.backward()
+        grad_squares=[]; grad_max=0.0
+        for parameter in model.parameters():
+            if parameter.grad is not None:
+                grad_squares.append(parameter.grad.detach().norm(2).square())
+                grad_max=max(grad_max,float(parameter.grad.detach().abs().max()))
+        history["grad_norm"].append(float(torch.sqrt(torch.stack(grad_squares).sum()).detach().cpu())
+                                    if grad_squares else 0.0)
+        history["grad_max_abs"].append(grad_max)
+        clip_norm=cfg.get("grad_clip_norm")
+        if clip_norm is not None:
+            clip_norm=float(clip_norm)
+            if clip_norm<=0: raise ValueError("grad_clip_norm must be positive")
+            torch.nn.utils.clip_grad_norm_(model.parameters(),clip_norm)
+        after_squares=[p.grad.detach().norm(2).square() for p in model.parameters() if p.grad is not None]
+        history["grad_norm_after_clip"].append(float(torch.sqrt(torch.stack(after_squares).sum()).detach().cpu())
+                                                if after_squares else 0.0)
         history["w_grad"].append(
             None if w is None or w.grad is None else float(w.grad.detach().cpu())
         )
         optimizer.step()
         history["train_loss"].append(float(obj.detach().cpu()))
+        history["train_base_objective"].append(float(base_obj.detach().cpu()))
+        history["train_position_penalty"].append(float(reg_terms["position"].detach().cpu()))
+        history["train_turnover_penalty"].append(float(reg_terms["turnover"].detach().cpu()))
 
         if iteration % eval_every == 0 or iteration == n_iters:
+            calibration_drift = (calibrate_batchnorm(model,features_train)
+                                 if bool(cfg.get("calibrate_batchnorm",False)) else None)
             val = validation_objective(model, S_val, features_val, Z_val, cfg, w)
             history["val_objective"].append(val)
             history["eval_iteration"].append(iteration)
             history["w"].append(None if w is None else float(w.detach().cpu()))
             history["wall_time"].append(time.time() - start_time)
+            history["batchnorm_running_stats"].append(_running_stat_summary(model))
+            history["batchnorm_calibration_drift"].append(calibration_drift)
+            history["val_holding_abs_quantiles"].append(_holding_abs_summary(model,features_val))
             current = payload(iteration, val)
             torch.save(current, ckpt_dir / "last.pt")
             if val < best_val:

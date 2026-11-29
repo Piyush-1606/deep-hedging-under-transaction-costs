@@ -137,3 +137,49 @@ def test_output_scale_multiplies_each_instrument_output():
     base_output = unscaled(features)
     scaled_output = scaled(features)
     torch.testing.assert_close(scaled_output, base_output * torch.tensor([2.0, 0.25]))
+
+
+def test_recurrent_holding_scale_is_fixed_and_only_changes_recurrent_inputs():
+    torch.manual_seed(71)
+    baseline=DeepHedge(4,2,2,recurrent=True,output_scale=(1.,25.),
+                       normalization="layernorm")
+    normalized=DeepHedge(4,2,2,recurrent=True,output_scale=(1.,25.),
+                         normalization="layernorm",recurrent_scale=(1.,25.))
+    normalized.networks.load_state_dict(baseline.networks.state_dict())
+    x=torch.randn(12,4,2)
+    baseline.eval(); normalized.eval()
+    a=baseline(x); b=normalized(x)
+    # The first decision has no previous position, so normalization cannot
+    # affect it. Later decisions receive prior positions in fixed instrument
+    # units; this changes inputs without imposing a cap on generated holdings.
+    torch.testing.assert_close(a[:,0],b[:,0],rtol=0,atol=0)
+    assert not torch.allclose(a[:,1:],b[:,1:])
+    assert torch.equal(normalized.recurrent_scale,torch.tensor([1.,25.]))
+
+
+def test_recurrent_scale_rejects_nonpositive_or_wrong_dimension():
+    import pytest
+    with pytest.raises(ValueError,match="recurrent_scale"):
+        DeepHedge(2,2,2,recurrent_scale=(1.,0.))
+    with pytest.raises(ValueError,match="recurrent_scale"):
+        DeepHedge(2,2,2,recurrent_scale=(1.,2.,3.))
+
+
+def test_default_recurrent_model_preserves_legacy_state_dict_structure():
+    model=DeepHedge(3,2,2,recurrent=True,normalization="layernorm")
+    assert model.recurrent_scale is None
+    assert "recurrent_scale" not in model.state_dict()
+
+
+def test_forward_step_matches_full_recurrent_forward():
+    torch.manual_seed(79)
+    model=DeepHedge(4,2,2,output_scale=(1.,25.),normalization="layernorm",
+                    recurrent_scale=(1.,25.)).eval()
+    x=torch.randn(7,4,2)
+    with torch.no_grad():
+        full=model(x)
+        previous=torch.zeros(7,2)
+        for k in range(4):
+            one=model.forward_step(k,x[:,k],previous)
+            torch.testing.assert_close(one,full[:,k])
+            previous=full[:,k]

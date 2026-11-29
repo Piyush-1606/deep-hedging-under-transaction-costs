@@ -1,0 +1,39 @@
+run_name: heston_nocost_pilot
+seed: 314159
+split_seeds:
+  train: 314159
+  val: 314159
+  test: 314159
+n_train_paths: 2000
+n_val_paths: 1000
+n_test_paths: 2000
+n_steps: 30
+n_substeps: 16
+T: 0.0821917808219178
+s0: 100.0
+strike: 100.0
+payoff: call
+heston:
+  alpha: 1.0
+  b: 0.04
+  rho: -0.7
+  sigma: 2.0
+  v0: 0.04
+integral_rule: left
+cost_eps: 0.0
+risk: mse
+batch_size: 256
+lr: 0.005
+n_iters: 100
+eval_every: 10
+torch_num_threads: 1
+output_scale: [1.0, 25.0]
+grid_candidates:
+  uniform_21x21:
+    n_x: 21
+    n_v: 21
+    spacing: uniform
+  piecewise_41x25:
+    n_x: 41
+    n_v: 25
+    spacing: piecewise

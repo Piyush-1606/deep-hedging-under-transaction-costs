@@ -8,7 +8,8 @@ from deephedge.models.strategy import DeepHedge
 from deephedge.payoffs import european_call
 from deephedge.risk import empirical_cvar
 from deephedge.simulators.black_scholes import simulate_bs
-from deephedge.train import load_checkpoint, train, validation_objective
+from deephedge.train import (calibrate_batchnorm, load_checkpoint, position_turnover_penalties,
+                             train, validation_objective)
 
 
 def _data(seed=71, n=2000, steps=2):
@@ -54,6 +55,13 @@ def test_mse_improves_validation_reproducibly_and_checkpoints_round_trip(tmp_pat
     _,_,h_other=train(_model(),S,f,z,Sv,fv,zv,cfg_other)
     assert h2["train_loss"] != h_other["train_loss"]
     assert h1["best_val_objective"] < h1["val_objective"][0]
+    assert len(h1["grad_norm"])==cfg["n_iters"]
+    assert np.isfinite(h1["grad_norm"]).all()
+    assert h1["grad_norm"]==h1["grad_norm_after_clip"]
+    assert len(h1["val_holding_abs_quantiles"])==len(h1["eval_iteration"])
+    for date_stats in h1["val_holding_abs_quantiles"]:
+        for instrument in date_stats:
+            assert instrument["median"] <= instrument["p95"] <= instrument["p99"] <= instrument["max"]
     clone=_model()
     load_checkpoint(tmp_path/"checkpoints"/cfg["run_name"] / "best.pt",clone)
     best.eval(); clone.eval()
@@ -83,6 +91,42 @@ def test_eval_output_independent_of_other_batch_paths():
     torch.testing.assert_close(alone,together,rtol=1e-12,atol=1e-14)
 
 
+def test_batchnorm_calibration_aligns_full_pool_train_and_eval_outputs():
+    torch.manual_seed(904)
+    model=DeepHedge(3,2,2,output_scale=(1.,25.),normalization="batchnorm")
+    features=torch.randn(256,3,2)
+    model.train()
+    with torch.no_grad(): train_output=model(features)
+    drift=calibrate_batchnorm(model,features)
+    assert drift is not None and drift["var_abs_max_drift"]>0
+    model.eval()
+    with torch.no_grad(): eval_output=model(features)
+    # Running variance uses the unbiased estimator; full-pool outputs should
+    # nevertheless agree closely after the explicit calibration pass.
+    assert torch.max(torch.abs(train_output-eval_output)).item()<1e-2
+
+
+def test_layernorm_has_no_running_statistics_or_batch_dependence():
+    torch.manual_seed(905)
+    model=DeepHedge(3,2,2,output_scale=(1.,25.),normalization="layernorm")
+    x=torch.randn(9,3,2); extra=torch.randn(15,3,2)
+    model.train()
+    with torch.no_grad(): alone=model(x[:1]); together=model(torch.cat((x[:1],extra)))[:1]
+    torch.testing.assert_close(alone,together,rtol=1e-6,atol=1e-7)
+    assert calibrate_batchnorm(model,x) is None
+    assert not any(isinstance(m,torch.nn.BatchNorm1d) for m in model.modules())
+
+
+def test_optional_gradient_clipping_is_logged_and_respects_bound(tmp_path):
+    S,f,z,p0=_data(n=300)
+    Sv,fv,zv,_=_data(seed=73,n=100)
+    cfg=_cfg(tmp_path,"mse",124);cfg.update(n_iters=4,eval_every=2,batch_size=64,
+      run_name="clip_test",p0=p0,grad_clip_norm=.5)
+    _,_,history=train(_model(),S,f,z,Sv,fv,zv,cfg)
+    assert max(history["grad_norm"])>.5
+    assert max(history["grad_norm_after_clip"])<=.50001
+
+
 def test_cvar_w_trains_and_validation_is_no_worse_than_no_trade(tmp_path):
     S,f,z,_=_data()
     Sv,fv,zv,_=_data(seed=72,n=500)
@@ -95,3 +139,32 @@ def test_cvar_w_trains_and_validation_is_no_worse_than_no_trade(tmp_path):
     trained=validation_objective(model,torch.tensor(Sv,dtype=torch.float32),fv,zv,cfg,
                                  torch.tensor(w,dtype=torch.float32))
     assert trained <= no_trade
+
+
+def test_position_and_turnover_penalties_match_hand_calculation():
+    S=torch.ones(1,3,2,dtype=torch.float64)
+    delta=torch.tensor([[[1.,2.],[3.,4.]]],dtype=torch.float64)
+    terms=position_turnover_penalties(S,delta,scale=(1.,2.))
+    torch.testing.assert_close(terms["position"],torch.tensor(3.75,dtype=torch.float64))
+    torch.testing.assert_close(terms["turnover"],torch.tensor(1.75,dtype=torch.float64))
+
+
+def test_regularized_mse_training_logs_components_and_preserves_baseline_default(tmp_path):
+    S,f,z,p0=_data(n=400,steps=2);Sv,fv,zv,_=_data(seed=72,n=200,steps=2)
+    cfg=_cfg(tmp_path,"mse",212);cfg.update(n_iters=8,eval_every=4,batch_size=64,p0=p0,
+        run_name="regularized",position_reg=.01,turnover_reg=.02,regularization_scale=(1.,))
+    model=DeepHedge(2,1,1,recurrent=True,hidden=2,normalization="layernorm")
+    _,_,history=train(model,S[:,:,:1],f,z,Sv[:,:,:1],fv,zv,cfg)
+    assert len(history["train_position_penalty"])==8
+    assert len(history["train_turnover_penalty"])==8
+    assert np.isfinite(history["train_loss"]).all()
+
+    # No regularization remains exactly the former MSE objective path.
+    cfg0=dict(cfg,position_reg=0.,turnover_reg=0.,run_name="regularization_off")
+    model0=DeepHedge(2,1,1,recurrent=True,hidden=2,normalization="layernorm")
+    _,_,h0=train(model0,S[:,:,:1],f,z,Sv[:,:,:1],fv,zv,cfg0)
+    cfgbase=dict(cfg0,run_name="regularization_default");cfgbase.pop("position_reg");cfgbase.pop("turnover_reg")
+    modelbase=DeepHedge(2,1,1,recurrent=True,hidden=2,normalization="layernorm")
+    _,_,hb=train(modelbase,S[:,:,:1],f,z,Sv[:,:,:1],fv,zv,cfgbase)
+    assert h0["train_loss"]==hb["train_loss"]
+    assert h0["val_objective"]==hb["val_objective"]
