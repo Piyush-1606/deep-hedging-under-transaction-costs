@@ -9,6 +9,7 @@ and intentionally do not reproduce the paper's iteration counts.
 from __future__ import annotations
 
 import json
+import hashlib
 import time
 from pathlib import Path
 from typing import Any
@@ -216,6 +217,23 @@ def train(model, S_train, features_train, Z_train, S_val, features_val, Z_val, c
             w = nn.Parameter(torch.quantile(-initial, alpha).detach().clone())
     optimizer_params = list(model.parameters()) + ([w] if w is not None else [])
     optimizer = torch.optim.Adam(optimizer_params, lr=lr)
+    scheduler = None
+    scheduler_cfg = cfg.get("lr_scheduler")
+    if scheduler_cfg is not None:
+        if not isinstance(scheduler_cfg, dict) or scheduler_cfg.get("name") != "reduce_on_plateau":
+            raise ValueError("lr_scheduler must be None or a reduce_on_plateau config")
+        factor = float(scheduler_cfg.get("factor", .5))
+        patience = int(scheduler_cfg.get("patience", 3))
+        cooldown = int(scheduler_cfg.get("cooldown", 0))
+        min_lr = float(scheduler_cfg.get("min_lr", 1e-5))
+        threshold = float(scheduler_cfg.get("threshold", 1e-4))
+        if not 0.0 < factor < 1.0 or patience < 0 or cooldown < 0 or min_lr < 0 or threshold < 0:
+            raise ValueError("invalid reduce_on_plateau scheduler parameters")
+        scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+            optimizer, mode="min", factor=factor, patience=patience,
+            threshold=threshold, threshold_mode=str(scheduler_cfg.get("threshold_mode", "rel")),
+            cooldown=cooldown, min_lr=min_lr, eps=float(scheduler_cfg.get("eps", 1e-8)),
+        )
     generator = torch.Generator(device="cpu")
     generator.manual_seed(seed if seed is not None else torch.seed())
 
@@ -224,11 +242,16 @@ def train(model, S_train, features_train, Z_train, S_val, features_val, Z_val, c
     result_dir = Path(cfg.get("results_dir", "results")) / run_name
     ckpt_dir.mkdir(parents=True, exist_ok=True)
     result_dir.mkdir(parents=True, exist_ok=True)
+    snapshot_dir = cfg.get("checkpoint_snapshots_dir")
+    if snapshot_dir is not None:
+        snapshot_dir = Path(snapshot_dir)
+        snapshot_dir.mkdir(parents=True, exist_ok=True)
     history = {"torch_version": torch.__version__, "config": _jsonable(cfg),
                "train_loss": [], "train_base_objective": [], "train_position_penalty": [],
                "train_turnover_penalty": [], "val_objective": [], "eval_iteration": [],
                "w": [], "w_grad": [], "grad_norm": [], "grad_norm_after_clip": [],
                "grad_max_abs": [], "wall_time": [],
+               "learning_rate": [], "learning_rate_at_eval": [],
                "batchnorm_running_stats": [], "batchnorm_calibration_drift": [],
                "val_holding_abs_quantiles": []}
 
@@ -251,14 +274,22 @@ def train(model, S_train, features_train, Z_train, S_val, features_val, Z_val, c
     history["batchnorm_running_stats"].append(_running_stat_summary(model))
     history["batchnorm_calibration_drift"].append(calibration_drift)
     history["val_holding_abs_quantiles"].append(_holding_abs_summary(model,features_val))
+    if scheduler is not None:
+        scheduler.step(baseline)
+    history["learning_rate_at_eval"].append(float(optimizer.param_groups[0]["lr"]))
     best_val = baseline
     best_payload = payload(0, best_val)
     torch.save(best_payload, ckpt_dir / "best.pt")
+    if snapshot_dir is not None:
+        torch.save(best_payload, snapshot_dir / "iteration_000000.pt")
 
     n_train = S_train.shape[0]
+    batch_sequence_digest = hashlib.sha256() if bool(cfg.get("record_batch_sequence_hash", False)) else None
     for iteration in range(1, n_iters + 1):
         model.train()
         indices = torch.randint(n_train, (min(batch_size, n_train),), generator=generator)
+        if batch_sequence_digest is not None:
+            batch_sequence_digest.update(indices.numpy().astype(np.int64, copy=False).tobytes())
         indices = indices.to(device)
         optimizer.zero_grad(set_to_none=True)
         delta=model(features_train[indices])
@@ -270,6 +301,7 @@ def train(model, S_train, features_train, Z_train, S_val, features_val, Z_val, c
         obj,base_obj,reg_terms=_regularized_objective(pnl,delta,S_train[indices],risk,cfg,w)
         if not torch.isfinite(obj):
             raise FloatingPointError(f"non-finite training objective at iteration {iteration}")
+        history["learning_rate"].append(float(optimizer.param_groups[0]["lr"]))
         obj.backward()
         grad_squares=[]; grad_max=0.0
         for parameter in model.parameters():
@@ -300,6 +332,8 @@ def train(model, S_train, features_train, Z_train, S_val, features_val, Z_val, c
             calibration_drift = (calibrate_batchnorm(model,features_train)
                                  if bool(cfg.get("calibrate_batchnorm",False)) else None)
             val = validation_objective(model, S_val, features_val, Z_val, cfg, w)
+            if scheduler is not None:
+                scheduler.step(val)
             history["val_objective"].append(val)
             history["eval_iteration"].append(iteration)
             history["w"].append(None if w is None else float(w.detach().cpu()))
@@ -307,8 +341,11 @@ def train(model, S_train, features_train, Z_train, S_val, features_val, Z_val, c
             history["batchnorm_running_stats"].append(_running_stat_summary(model))
             history["batchnorm_calibration_drift"].append(calibration_drift)
             history["val_holding_abs_quantiles"].append(_holding_abs_summary(model,features_val))
+            history["learning_rate_at_eval"].append(float(optimizer.param_groups[0]["lr"]))
             current = payload(iteration, val)
             torch.save(current, ckpt_dir / "last.pt")
+            if snapshot_dir is not None:
+                torch.save(current, snapshot_dir / f"iteration_{iteration:06d}.pt")
             if val < best_val:
                 best_val = val
                 best_payload = current
@@ -316,6 +353,7 @@ def train(model, S_train, features_train, Z_train, S_val, features_val, Z_val, c
 
     history["total_wall_time"] = time.time() - start_time
     history["best_val_objective"] = best_val
+    history["batch_sequence_sha256"] = None if batch_sequence_digest is None else batch_sequence_digest.hexdigest()
     with (result_dir / "history.json").open("w", encoding="utf-8") as f:
         json.dump(_jsonable(history), f, indent=2)
     with (result_dir / "config.json").open("w", encoding="utf-8") as f:

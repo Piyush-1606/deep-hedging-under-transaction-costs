@@ -2,6 +2,7 @@
 import numpy as np
 import torch
 from scipy.stats import norm
+import deephedge.train as training_module
 
 from deephedge.models.features import make_features_bs
 from deephedge.models.strategy import DeepHedge
@@ -168,3 +169,33 @@ def test_regularized_mse_training_logs_components_and_preserves_baseline_default
     _,_,hb=train(modelbase,S[:,:,:1],f,z,Sv[:,:,:1],fv,zv,cfgbase)
     assert h0["train_loss"]==hb["train_loss"]
     assert h0["val_objective"]==hb["val_objective"]
+
+
+def test_optional_validation_snapshots_preserve_each_training_prefix(tmp_path):
+    S,f,z,p0=_data(n=300,steps=2);Sv,fv,zv,_=_data(seed=72,n=100,steps=2)
+    cfg=_cfg(tmp_path,"mse",321)
+    snapshots=tmp_path/"snapshots"
+    cfg.update(n_iters=4,eval_every=2,batch_size=64,p0=p0,
+               run_name="snapshot_run",checkpoint_snapshots_dir=snapshots)
+    model=DeepHedge(2,1,1,recurrent=True,hidden=2,normalization="layernorm")
+    train(model,S[:,:,:1],f,z,Sv[:,:,:1],fv,zv,cfg)
+    files=sorted(snapshots.glob("iteration_*.pt"))
+    assert [p.name for p in files]==[
+        "iteration_000000.pt","iteration_000002.pt","iteration_000004.pt"]
+    assert [torch.load(p,map_location="cpu",weights_only=False)["iteration"] for p in files]==[0,2,4]
+
+
+def test_opt_in_plateau_scheduler_and_update_learning_rate_history(tmp_path,monkeypatch):
+    S,f,z,p0=_data(n=300,steps=2);Sv,fv,zv,_=_data(seed=72,n=100,steps=2)
+    cfg=_cfg(tmp_path,"mse",322)
+    cfg.update(n_iters=6,eval_every=2,batch_size=64,p0=p0,lr=.004,
+      run_name="plateau_scheduler",lr_scheduler={"name":"reduce_on_plateau","factor":.5,
+      "patience":0,"cooldown":0,"min_lr":.001,"threshold":0.})
+    monkeypatch.setattr(training_module,"validation_objective",lambda *args,**kwargs:1.0)
+    model=DeepHedge(2,1,1,recurrent=True,hidden=2,normalization="layernorm")
+    _,_,history=train(model,S[:,:,:1],f,z,Sv[:,:,:1],fv,zv,cfg)
+    rates=history["learning_rate"]
+    assert len(rates)==6
+    assert rates[:2]==[.004,.004]
+    assert rates[2:]==[.002,.002,.001,.001]
+    assert history["learning_rate_at_eval"]==[.004,.002,.001,.001]
