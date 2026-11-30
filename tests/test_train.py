@@ -1,4 +1,5 @@
 """Fast deterministic checks for the finite-pool training loop."""
+import json
 import numpy as np
 import torch
 from scipy.stats import norm
@@ -170,6 +171,55 @@ def test_regularized_mse_training_logs_components_and_preserves_baseline_default
     assert h0["train_loss"]==hb["train_loss"]
     assert h0["val_objective"]==hb["val_objective"]
 
+    # Opting into raw-MSE selection is identical when both coefficients are
+    # zero, while the historical default criterion remains regularized-objective.
+    cfgraw=dict(cfgbase,run_name="raw_selection_zero_reg",checkpoint_selection="raw_validation_mse")
+    modelraw=DeepHedge(2,1,1,recurrent=True,hidden=2,normalization="layernorm")
+    _,_,hr=train(modelraw,S[:,:,:1],f,z,Sv[:,:,:1],fv,zv,cfgraw)
+    assert h0["train_loss"]==hr["train_loss"]
+    assert h0["val_objective"]==hr["val_objective"]
+    assert h0["eval_iteration"]==hr["eval_iteration"]
+    assert h0["selected_checkpoint_iteration"]==hr["selected_checkpoint_iteration"]
+
+
+def test_raw_validation_mse_selection_logs_regularization_and_reproduces_batch_prefix(tmp_path):
+    S,f,z,p0=_data(seed=81,n=500,steps=2)
+    Sv,fv,zv,_=_data(seed=82,n=250,steps=2)
+    cfg=_cfg(tmp_path,"mse",919)
+    cfg.update(n_iters=12,eval_every=2,batch_size=64,p0=p0,
+               checkpoint_selection="raw_validation_mse",record_batch_sequence_hash=True,
+               position_reg=.05,turnover_reg=.01,regularization_scale=(1.,),
+               run_name="raw_select_regularized")
+    best,_,history=train(_model(seed=31),S,f,z,Sv,fv,zv,cfg)
+
+    selected_idx=int(np.argmin(history["val_base_objective"]))
+    selected_iteration=history["eval_iteration"][selected_idx]
+    assert history["selected_checkpoint_iteration"]==selected_iteration
+    assert history["checkpoint_selection"]=="raw_validation_mse"
+    assert len(history["val_position_penalty"])==len(history["eval_iteration"])
+    assert len(history["val_turnover_penalty"])==len(history["eval_iteration"])
+    expected=(np.asarray(history["val_base_objective"])
+              +.05*np.asarray(history["val_position_penalty"])
+              +.01*np.asarray(history["val_turnover_penalty"]))
+    np.testing.assert_allclose(history["val_objective"],expected,rtol=1e-6,atol=1e-7)
+
+    checkpoint=tmp_path/"checkpoints"/cfg["run_name"] / "best.pt"
+    payload=torch.load(checkpoint,map_location="cpu",weights_only=False)
+    assert payload["iteration"]==selected_iteration
+    assert payload["checkpoint_selection"]=="raw_validation_mse"
+    clone=_model(seed=31)
+    load_checkpoint(checkpoint,clone)
+    best.eval();clone.eval()
+    with torch.no_grad():
+        torch.testing.assert_close(best(fv),clone(fv),rtol=0,atol=0)
+
+    # A second coefficient set changes gradients but retains the same seeded
+    # minibatch index sequence for a fair candidate comparison.
+    cfg2=dict(cfg,run_name="raw_select_other_regularization",position_reg=.01,turnover_reg=.05)
+    train(_model(seed=31),S,f,z,Sv,fv,zv,cfg2)
+    other=json.loads((tmp_path/"results"/cfg2["run_name"] / "history.json").read_text())
+    assert history["batch_sequence_sha256"]==other["batch_sequence_sha256"]
+
 
 def test_optional_validation_snapshots_preserve_each_training_prefix(tmp_path):
     S,f,z,p0=_data(n=300,steps=2);Sv,fv,zv,_=_data(seed=72,n=100,steps=2)
@@ -191,7 +241,9 @@ def test_opt_in_plateau_scheduler_and_update_learning_rate_history(tmp_path,monk
     cfg.update(n_iters=6,eval_every=2,batch_size=64,p0=p0,lr=.004,
       run_name="plateau_scheduler",lr_scheduler={"name":"reduce_on_plateau","factor":.5,
       "patience":0,"cooldown":0,"min_lr":.001,"threshold":0.})
-    monkeypatch.setattr(training_module,"validation_objective",lambda *args,**kwargs:1.0)
+    monkeypatch.setattr(training_module,"_validation_metrics",lambda *args,**kwargs:{
+        "raw_objective":1.0,"regularized_objective":1.0,
+        "position_penalty":0.0,"turnover_penalty":0.0})
     model=DeepHedge(2,1,1,recurrent=True,hidden=2,normalization="layernorm")
     _,_,history=train(model,S[:,:,:1],f,z,Sv[:,:,:1],fv,zv,cfg)
     rates=history["learning_rate"]

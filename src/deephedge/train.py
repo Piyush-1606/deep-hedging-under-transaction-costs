@@ -91,16 +91,25 @@ def _regularized_objective(pnl, delta, S, risk, cfg, w=None):
 
 
 @torch.no_grad()
-def validation_objective(model, S, features, Z, cfg, w=None) -> float:
-    """Evaluate full-pool objective without changing parameters or BN stats."""
+def _validation_metrics(model, S, features, Z, cfg, w=None) -> dict[str, float]:
+    """Evaluate raw and regularized full-pool objectives without gradients."""
     was_training = model.training
     model.eval()
     delta=model(features)
     pnl=terminal_pnl_breakdown(S,delta,Z,0.0 if cfg["risk"] in ("cvar","entropic")
                else cfg.get("p0",0.0),cfg.get("cost_eps",0.0))["pnl"]
-    objective,_,_=_regularized_objective(pnl,delta,S,cfg["risk"],cfg,w)
+    objective,base,terms=_regularized_objective(pnl,delta,S,cfg["risk"],cfg,w)
     model.train(was_training)
-    return float(objective.item())
+    return {"raw_objective": float(base.item()),
+            "regularized_objective": float(objective.item()),
+            "position_penalty": float(terms["position"].item()),
+            "turnover_penalty": float(terms["turnover"].item())}
+
+
+@torch.no_grad()
+def validation_objective(model, S, features, Z, cfg, w=None) -> float:
+    """Evaluate full-pool regularized objective without changing BN stats."""
+    return _validation_metrics(model, S, features, Z, cfg, w)["regularized_objective"]
 
 
 def load_checkpoint(path: str | Path, model: nn.Module, *, map_location="cpu"):
@@ -180,6 +189,11 @@ def train(model, S_train, features_train, Z_train, S_val, features_val, Z_val, c
         raise ValueError("grad_clip_norm must be positive")
     if risk == "mse" and "p0" not in cfg:
         raise ValueError("MSE training requires cfg.p0")
+    checkpoint_selection = str(cfg.get("checkpoint_selection", "regularized_objective"))
+    if checkpoint_selection not in {"regularized_objective", "raw_validation_mse"}:
+        raise ValueError("checkpoint_selection must be 'regularized_objective' or 'raw_validation_mse'")
+    if checkpoint_selection == "raw_validation_mse" and risk != "mse":
+        raise ValueError("raw_validation_mse checkpoint selection requires risk='mse'")
     seed = cfg.get("seed")
     if seed is not None:
         seed = int(seed)
@@ -249,14 +263,18 @@ def train(model, S_train, features_train, Z_train, S_val, features_val, Z_val, c
     history = {"torch_version": torch.__version__, "config": _jsonable(cfg),
                "train_loss": [], "train_base_objective": [], "train_position_penalty": [],
                "train_turnover_penalty": [], "val_objective": [], "eval_iteration": [],
+               "val_base_objective": [], "val_position_penalty": [],
+               "val_turnover_penalty": [], "checkpoint_selection_value": [],
                "w": [], "w_grad": [], "grad_norm": [], "grad_norm_after_clip": [],
                "grad_max_abs": [], "wall_time": [],
                "learning_rate": [], "learning_rate_at_eval": [],
                "batchnorm_running_stats": [], "batchnorm_calibration_drift": [],
                "val_holding_abs_quantiles": []}
 
-    def payload(iteration, best_val):
-        return {"iteration": iteration, "best_val_objective": best_val,
+    def payload(iteration, selected_val_objective, selection_value):
+        return {"iteration": iteration, "best_val_objective": selected_val_objective,
+                "checkpoint_selection": checkpoint_selection,
+                "checkpoint_selection_value": selection_value,
                 "model_state_dict": {k: v.detach().cpu().clone() for k,v in model.state_dict().items()},
                 "w": None if w is None else float(w.detach().cpu()),
                 "config": _jsonable(cfg), "torch_version": torch.__version__}
@@ -265,10 +283,18 @@ def train(model, S_train, features_train, Z_train, S_val, features_val, Z_val, c
     # across host suspend/resume in this environment.
     start_time = time.time()
     best_val = float("inf")
+    best_selection_value = float("inf")
     best_payload = None
     # Baseline evaluation and initial best checkpoint are also full validation.
-    baseline = validation_objective(model, S_val, features_val, Z_val, cfg, w)
+    baseline_metrics = _validation_metrics(model, S_val, features_val, Z_val, cfg, w)
+    baseline = baseline_metrics["regularized_objective"]
+    baseline_selection = (baseline_metrics["raw_objective"] if checkpoint_selection == "raw_validation_mse"
+                         else baseline)
     history["val_objective"].append(baseline)
+    history["val_base_objective"].append(baseline_metrics["raw_objective"])
+    history["val_position_penalty"].append(baseline_metrics["position_penalty"])
+    history["val_turnover_penalty"].append(baseline_metrics["turnover_penalty"])
+    history["checkpoint_selection_value"].append(baseline_selection)
     history["eval_iteration"].append(0)
     history["w"].append(None if w is None else float(w.detach().cpu()))
     history["batchnorm_running_stats"].append(_running_stat_summary(model))
@@ -278,7 +304,8 @@ def train(model, S_train, features_train, Z_train, S_val, features_val, Z_val, c
         scheduler.step(baseline)
     history["learning_rate_at_eval"].append(float(optimizer.param_groups[0]["lr"]))
     best_val = baseline
-    best_payload = payload(0, best_val)
+    best_selection_value = baseline_selection
+    best_payload = payload(0, best_val, best_selection_value)
     torch.save(best_payload, ckpt_dir / "best.pt")
     if snapshot_dir is not None:
         torch.save(best_payload, snapshot_dir / "iteration_000000.pt")
@@ -331,10 +358,17 @@ def train(model, S_train, features_train, Z_train, S_val, features_val, Z_val, c
         if iteration % eval_every == 0 or iteration == n_iters:
             calibration_drift = (calibrate_batchnorm(model,features_train)
                                  if bool(cfg.get("calibrate_batchnorm",False)) else None)
-            val = validation_objective(model, S_val, features_val, Z_val, cfg, w)
+            val_metrics = _validation_metrics(model, S_val, features_val, Z_val, cfg, w)
+            val = val_metrics["regularized_objective"]
+            selection_value = (val_metrics["raw_objective"] if checkpoint_selection == "raw_validation_mse"
+                              else val)
             if scheduler is not None:
                 scheduler.step(val)
             history["val_objective"].append(val)
+            history["val_base_objective"].append(val_metrics["raw_objective"])
+            history["val_position_penalty"].append(val_metrics["position_penalty"])
+            history["val_turnover_penalty"].append(val_metrics["turnover_penalty"])
+            history["checkpoint_selection_value"].append(selection_value)
             history["eval_iteration"].append(iteration)
             history["w"].append(None if w is None else float(w.detach().cpu()))
             history["wall_time"].append(time.time() - start_time)
@@ -342,17 +376,21 @@ def train(model, S_train, features_train, Z_train, S_val, features_val, Z_val, c
             history["batchnorm_calibration_drift"].append(calibration_drift)
             history["val_holding_abs_quantiles"].append(_holding_abs_summary(model,features_val))
             history["learning_rate_at_eval"].append(float(optimizer.param_groups[0]["lr"]))
-            current = payload(iteration, val)
+            current = payload(iteration, val, selection_value)
             torch.save(current, ckpt_dir / "last.pt")
             if snapshot_dir is not None:
                 torch.save(current, snapshot_dir / f"iteration_{iteration:06d}.pt")
-            if val < best_val:
+            if selection_value < best_selection_value:
                 best_val = val
+                best_selection_value = selection_value
                 best_payload = current
                 torch.save(best_payload, ckpt_dir / "best.pt")
 
     history["total_wall_time"] = time.time() - start_time
     history["best_val_objective"] = best_val
+    history["best_checkpoint_selection_value"] = best_selection_value
+    history["checkpoint_selection"] = checkpoint_selection
+    history["selected_checkpoint_iteration"] = int(best_payload["iteration"])
     history["batch_sequence_sha256"] = None if batch_sequence_digest is None else batch_sequence_digest.hexdigest()
     with (result_dir / "history.json").open("w", encoding="utf-8") as f:
         json.dump(_jsonable(history), f, indent=2)
