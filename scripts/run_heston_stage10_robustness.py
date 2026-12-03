@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import csv
 import hashlib
+import io
 import json
 import os
 import platform
@@ -77,7 +78,7 @@ _ALLOWED_TRANSITIONS = {
     "evaluation_in_progress": {"evaluation_completed", "failed"},
     "evaluation_completed": {"reporting_in_progress", "failed"},
     "reporting_in_progress": {"reporting_completed", "failed"},
-    "reporting_completed": set(), "failed": set(),
+    "reporting_completed": {"failed"}, "failed": set(),
 }
 
 
@@ -221,12 +222,15 @@ def verify_checkpoint(checkpoint_path: Path, config_path: Path, *, seed: int,
     checkpoint_path, config_path = Path(checkpoint_path), Path(config_path)
     if not checkpoint_path.is_file() or not config_path.is_file():
         raise FileNotFoundError(f"missing frozen checkpoint/config: {checkpoint_path}, {config_path}")
-    checkpoint_hash, config_hash = file_sha256(checkpoint_path), file_sha256(config_path)
+    checkpoint_bytes = checkpoint_path.read_bytes()
+    config_bytes = config_path.read_bytes()
+    checkpoint_hash = hashlib.sha256(checkpoint_bytes).hexdigest()
+    config_hash = hashlib.sha256(config_bytes).hexdigest()
     if expected_checkpoint_hash and checkpoint_hash != expected_checkpoint_hash:
         raise ValueError(f"checkpoint SHA-256 does not match frozen metadata: {checkpoint_path}")
     if expected_config_file_hash and config_hash != expected_config_file_hash:
         raise ValueError(f"configuration file SHA-256 does not match frozen metadata: {config_path}")
-    cfg = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    cfg = yaml.safe_load(config_bytes.decode("utf-8"))
     if not isinstance(cfg, dict):
         raise ValueError(f"configuration is not a YAML mapping: {config_path}")
     config_canonical_hash = canonical_sha256(cfg)
@@ -234,7 +238,7 @@ def verify_checkpoint(checkpoint_path: Path, config_path: Path, *, seed: int,
         raise ValueError(f"canonical configuration SHA-256 does not match frozen metadata: {config_path}")
     _validate_config(cfg, seed=seed, target_eps=target_eps,
                      turnover_reg=turnover_reg, baseline=baseline)
-    payload = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    payload = torch.load(io.BytesIO(checkpoint_bytes), map_location="cpu", weights_only=False)
     if payload.get("config") != cfg:
         raise ValueError(f"checkpoint embedded configuration differs from {config_path}")
     if int(payload.get("iteration", -1)) != int(selected_iteration):
@@ -245,7 +249,8 @@ def verify_checkpoint(checkpoint_path: Path, config_path: Path, *, seed: int,
     except Exception as exc:
         raise ValueError(f"checkpoint architecture/state mismatch: {checkpoint_path}") from exc
     return {
-        "seed": seed, "policy_id": "frictionless_baseline" if baseline else
+        "seed": seed, "run_name": cfg["run_name"],
+        "policy_id": "frictionless_baseline" if baseline else
             ("cost_unregularized" if turnover_reg == 0 else "cost_turnover_001"),
         "training_cost_eps": 0.0 if baseline else target_eps,
         "position_reg": 0.0, "turnover_reg": turnover_reg,
@@ -323,6 +328,7 @@ def validate_checkpoint_inventory(root: Path = ROOT) -> list[dict[str, Any]]:
             "training_history_sha256": file_sha256(history_path),
             "training_history_selected_iteration": history_selected_update,
             "checkpoint_hash_available_in_historical_metadata": False,
+            "source_kind": "stage9b_selection_and_history",
         })
         records.append(baseline_record)
         for eps in TRAINING_EPS:
@@ -368,11 +374,146 @@ def validate_checkpoint_inventory(root: Path = ROOT) -> list[dict[str, Any]]:
                     "freeze_manifest_sha256": file_sha256(freeze_path),
                     "criterion": run_manifest.get("criterion"),
                     "selected_raw_validation_net_mse": run_manifest.get("selected_raw_validation_net_mse"),
+                    "expected_run_manifest_checkpoint_sha256": run_manifest["checkpoint_sha256"],
+                    "expected_run_manifest_configuration_canonical_sha256": run_manifest["config_sha256"],
+                    "saved_config_sha256": run_manifest["saved_config_sha256"],
+                    "source_kind": "stage9d_run_and_freeze_manifests",
                 }
                 records.append(record)
     if len(records) != 35:
         raise RuntimeError(f"expected 35 verified checkpoints, got {len(records)}")
     return records
+
+
+def _record_path(value: str, root: Path) -> Path:
+    path = Path(value)
+    return path if path.is_absolute() else Path(root) / path
+
+
+def _verify_checkpoint_selection_lineage(record: dict, root: Path) -> None:
+    """Recheck Stage 9B/9D selection records against the current inventory."""
+    selection = record.get("selection_record", {})
+    source_kind = selection.get("source_kind")
+    if source_kind == "stage9d_run_and_freeze_manifests":
+        run_path = _record_path(selection["run_manifest_path"], root)
+        freeze_path = _record_path(selection["freeze_manifest_path"], root)
+        run_bytes, freeze_bytes = run_path.read_bytes(), freeze_path.read_bytes()
+        if hashlib.sha256(run_bytes).hexdigest() != selection["run_manifest_sha256"]:
+            raise ValueError(f"Stage 9D run manifest changed since inventory: {run_path}")
+        if hashlib.sha256(freeze_bytes).hexdigest() != selection["freeze_manifest_sha256"]:
+            raise ValueError(f"Stage 9D freeze manifest changed since inventory: {freeze_path}")
+        run_manifest = json.loads(run_bytes)
+        frozen = json.loads(freeze_bytes)
+        if run_manifest.get("run_name") != record["run_name"]:
+            raise ValueError("Stage 9D run manifest identity changed")
+        if "selected_iteration" not in run_manifest:
+            raise ValueError("Stage 9D run manifest lacks required selected_iteration")
+        if int(run_manifest["selected_iteration"]) != int(record["selected_iteration"]):
+            raise ValueError("Stage 9D run-manifest selected iteration differs from Stage 10 inventory")
+        if run_manifest.get("checkpoint_sha256") != record["checkpoint_sha256"]:
+            raise ValueError("Stage 9D run-manifest checkpoint hash differs from Stage 10 inventory")
+        if run_manifest.get("checkpoint_sha256") != selection.get("expected_run_manifest_checkpoint_sha256"):
+            raise ValueError("Stage 9D run-manifest checkpoint hash differs from recorded lineage")
+        if run_manifest.get("config_sha256") != record["configuration_canonical_sha256"]:
+            raise ValueError("Stage 9D run-manifest config hash differs from Stage 10 inventory")
+        if run_manifest.get("config_sha256") != selection.get("expected_run_manifest_configuration_canonical_sha256"):
+            raise ValueError("Stage 9D run-manifest config hash differs from recorded lineage")
+        frozen_rows = {row.get("run_name"): row for row in frozen.get("runs", [])}
+        frozen_row = frozen_rows.get(record["run_name"])
+        if not frozen.get("all_30_checkpoints_frozen") or frozen_row is None:
+            raise ValueError("Stage 9D freeze manifest no longer contains this frozen run")
+        if int(frozen_row.get("selected_iteration", -1)) != record["selected_iteration"]:
+            raise ValueError("Stage 9D frozen selected iteration differs from Stage 10 inventory")
+        if int(run_manifest["selected_iteration"]) != int(frozen_row["selected_iteration"]):
+            raise ValueError("Stage 9D run-manifest selected iteration differs from freeze manifest")
+        if frozen_row.get("selected_raw_validation_net_mse") != run_manifest.get("selected_raw_validation_net_mse"):
+            raise ValueError("Stage 9D frozen validation selection differs from its run manifest")
+        optional_hash = frozen_row.get("checkpoint_sha256")
+        if optional_hash and optional_hash != record["checkpoint_sha256"]:
+            raise ValueError("Stage 9D freeze checkpoint hash differs from the verified file")
+        optional_cfg = frozen_row.get("config_sha256") or frozen_row.get("configuration_sha256")
+        if optional_cfg and optional_cfg != record["configuration_canonical_sha256"]:
+            raise ValueError("Stage 9D freeze config hash differs from the verified config")
+        saved_cfg = root / "results/heston_stage9/phase_d_cost_aware_training/training_runs" / record["run_name"] / "config.json"
+        saved_bytes = saved_cfg.read_bytes()
+        if (run_manifest.get("saved_config_sha256") != selection["saved_config_sha256"]
+                or hashlib.sha256(saved_bytes).hexdigest() != selection["saved_config_sha256"]):
+            raise ValueError("Stage 9D saved config artifact changed since inventory")
+        if json.loads(saved_bytes) != record["configuration"]:
+            raise ValueError("Stage 9D saved config artifact differs from verified configuration")
+        return
+
+    if source_kind == "stage9b_selection_and_history":
+        selection_path = _record_path(selection["path"], root)
+        history_path = _record_path(selection["training_history_path"], root)
+        selection_bytes, history_bytes = selection_path.read_bytes(), history_path.read_bytes()
+        if hashlib.sha256(selection_bytes).hexdigest() != selection["sha256"]:
+            raise ValueError(f"Stage 9B selection record changed since inventory: {selection_path}")
+        if hashlib.sha256(history_bytes).hexdigest() != selection["training_history_sha256"]:
+            raise ValueError(f"Stage 9B training history changed since inventory: {history_path}")
+        selected = json.loads(selection_bytes)
+        history = json.loads(history_bytes)
+        best_index = int(np.argmin(history["val_base_objective"]))
+        if int(selected.get("selected_update", -1)) != record["selected_iteration"]:
+            raise ValueError("Stage 9B selection iteration differs from Stage 10 inventory")
+        if int(history["eval_iteration"][best_index]) != record["selected_iteration"]:
+            raise ValueError("Stage 9B history no longer supports the selected checkpoint")
+        if int(history.get("selected_checkpoint_iteration", -1)) != record["selected_iteration"]:
+            raise ValueError("Stage 9B history checkpoint iteration differs from inventory")
+        if selected.get("test_used_for_selection") is not False or selected.get("checkpoint_round_trip_outputs_exact") is not True:
+            raise ValueError("Stage 9B selection record no longer attests valid selection/restore")
+        return
+    raise ValueError(f"unsupported checkpoint selection provenance kind: {source_kind!r}")
+
+
+def _load_policy_model(record: dict, *, root: Path = ROOT, manifest: dict | None = None,
+                       manifest_path: Path | None = None, scenario_id: str | None = None,
+                       lineage_verifier=None) -> tuple[DeepHedge, dict]:
+    """Verify checkpoint/config bytes, then load weights from those exact bytes."""
+    root = Path(root)
+    checkpoint_path = _record_path(record["checkpoint_path"], root)
+    config_path = _record_path(record["configuration_path"], root)
+    checkpoint_bytes = checkpoint_path.read_bytes()
+    config_bytes = config_path.read_bytes()
+    checkpoint_sha = hashlib.sha256(checkpoint_bytes).hexdigest()
+    config_sha = hashlib.sha256(config_bytes).hexdigest()
+    config = yaml.safe_load(config_bytes.decode("utf-8"))
+    config_canonical_sha = canonical_sha256(config)
+    if checkpoint_sha != record["checkpoint_sha256"] or len(checkpoint_bytes) != record["checkpoint_size_bytes"]:
+        raise ValueError(f"checkpoint hash/size changed since Stage 10 inventory: {checkpoint_path}")
+    if config_sha != record["configuration_sha256"]:
+        raise ValueError(f"configuration file hash changed since Stage 10 inventory: {config_path}")
+    if config_canonical_sha != record["configuration_canonical_sha256"]:
+        raise ValueError(f"canonical config hash changed since Stage 10 inventory: {config_path}")
+    if config != record["configuration"]:
+        raise ValueError(f"configuration content changed since Stage 10 inventory: {config_path}")
+    (lineage_verifier or _verify_checkpoint_selection_lineage)(record, root)
+    verification = {
+        "scenario_id": scenario_id, "seed": record["seed"], "run_name": record["run_name"],
+        "checkpoint_path": record["checkpoint_path"], "checkpoint_sha256": checkpoint_sha,
+        "checkpoint_size_bytes": len(checkpoint_bytes),
+        "configuration_path": record["configuration_path"], "configuration_sha256": config_sha,
+        "configuration_canonical_sha256": config_canonical_sha,
+        "verified_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "status": "verified_bytes_ready_to_load",
+    }
+    if manifest is not None:
+        manifest.setdefault("checkpoint_load_verifications", []).append(verification)
+        if manifest_path is None:
+            raise ValueError("manifest_path is required when recording checkpoint load verification")
+        _atomic_json(manifest_path, manifest)
+
+    # Deserialize the same immutable bytes that passed the hash checks above.
+    payload = torch.load(io.BytesIO(checkpoint_bytes), map_location="cpu", weights_only=False)
+    if payload.get("config") != config or int(payload.get("iteration", -1)) != int(record["selected_iteration"]):
+        raise ValueError(f"checkpoint payload identity/iteration differs from inventory: {checkpoint_path}")
+    model = _model_from_config(config)
+    model.load_state_dict(payload["model_state_dict"], strict=True)
+    verification["status"] = "loaded"
+    verification["loaded_at_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    if manifest is not None:
+        _atomic_json(manifest_path, manifest)
+    return model, verification
 
 
 def scenario_parameters(scenario: dict) -> dict[str, Any]:
@@ -417,6 +558,7 @@ def _generate_and_persist_test_dataset(manifest: dict, *, scenario_id: str, para
     """Record actual test access before invoking generation; persist fingerprints after save."""
     if manifest["status"]["current"] != "evaluation_in_progress":
         raise ValueError("test data may only be generated during evaluation_in_progress")
+    _verify_test_generation_prerequisites(manifest, manifest_path)
     simulation_fn = _simulate_dataset if simulation_fn is None else simulation_fn
     persistence_fn = _save_dataset if persistence_fn is None else persistence_fn
     manifest["status"]["test_data_accessed"] = True
@@ -432,14 +574,45 @@ def _generate_and_persist_test_dataset(manifest: dict, *, scenario_id: str, para
             raise RuntimeError("test dataset persistence did not return file and array fingerprints")
         manifest["data_access_events"].append({"event": "test_data_generated_and_persisted",
             "scenario_id": scenario_id, "at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "path": metadata.get("path", _relative(path)), "size_bytes": metadata.get("size_bytes", path.stat().st_size),
             "dataset_sha256": metadata["file_sha256"],
             "array_fingerprints": metadata["arrays"]})
         _atomic_json(manifest_path, manifest)
         return data, metadata
     except Exception as exc:
-        _transition(manifest, "failed", detail=f"{type(exc).__name__}: {exc}", test_data_accessed=True)
-        _atomic_json(manifest_path, manifest)
+        _record_failure(manifest, manifest_path, exc, stage="test_data_generation")
         raise
+
+
+def _verify_test_generation_prerequisites(manifest: dict, manifest_path: Path) -> None:
+    attestations = manifest.get("data_use_attestations", {})
+    required = (
+        "calibration_used_only_for_calibration_and_delta_grid_construction_validation",
+        "calibration_never_used_for_final_test_performance_metrics",
+        "test_never_used_for_calibration_pricing_grid_selection_checkpoint_selection_or_training",
+        "test_generated_only_after_provenance_and_calibration_records_persisted",
+        "test_access_recorded_before_generation_starts",
+    )
+    if any(attestations.get(key) is not True for key in required):
+        raise RuntimeError("data-use attestations are absent or false")
+    scenario_rows = manifest.get("scenarios", [])
+    if len(scenario_rows) != len(SCENARIOS) or any(not row.get("calibration_data") for row in scenario_rows):
+        raise RuntimeError("all scenario calibration fingerprints must be persisted before test generation")
+    if len(manifest.get("checkpoints", [])) != 35:
+        raise RuntimeError("frozen checkpoint inventory must be persisted before test generation")
+    persisted = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
+    if persisted.get("status", {}).get("current") != "evaluation_in_progress":
+        raise RuntimeError("evaluation provenance status is not persisted before test generation")
+    if len(persisted.get("scenarios", [])) != len(SCENARIOS) or any(
+            not row.get("calibration_data") for row in persisted.get("scenarios", [])):
+        raise RuntimeError("calibration records are not durably persisted before test generation")
+    if len(persisted.get("checkpoints", [])) != 35 or not persisted.get("code_revision") or not persisted.get("stage9d_freeze_manifest"):
+        raise RuntimeError("required checkpoint/code/freeze provenance is not persisted before test generation")
+    if any(persisted.get("data_use_attestations", {}).get(key) is not True for key in required):
+        raise RuntimeError("data-use attestations are not durably persisted before test generation")
+    for field in ("checkpoints", "scenarios", "code_revision", "stage9d_freeze_manifest", "data_use_attestations"):
+        if canonical_sha256(persisted.get(field)) != canonical_sha256(manifest.get(field)):
+            raise RuntimeError(f"persisted {field} differs from the current in-memory provenance record")
 
 
 def _new_manifest(checkpoints: list[dict], freeze_path: Path, root: Path, out: Path) -> dict:
@@ -459,6 +632,15 @@ def _new_manifest(checkpoints: list[dict], freeze_path: Path, root: Path, out: P
         "common_test_paths_within_scenario": True,
         "independent_test_datasets_across_scenarios": True,
         "checkpoints": checkpoints, "scenarios": [], "results": [], "paired_comparisons": [],
+        "checkpoint_load_verifications": [],
+        "data_use_attestations": {
+            "calibration_used_only_for_calibration_and_delta_grid_construction_validation": True,
+            "calibration_never_used_for_final_test_performance_metrics": True,
+            "test_never_used_for_calibration_pricing_grid_selection_checkpoint_selection_or_training": True,
+            "test_generated_only_after_provenance_and_calibration_records_persisted": True,
+            "test_access_recorded_before_generation_starts": True,
+            "control_flow_basis": "calibration loop and all scenario records complete before evaluation phase; test helper verifies persisted records, marks access and atomically writes the start event before invoking simulation",
+        },
         "outputs": [], "status": {"current": "planned", "test_data_accessed": False, "transitions": [
             {"state": "planned", "at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
              "test_data_accessed": False}]}, "data_access_events": [],
@@ -719,12 +901,112 @@ def _verify_output_inventory(out: Path, root: Path, inventory: list[dict[str, An
             raise RuntimeError(f"Stage 10 output hash verification failed: {path}")
 
 
+def _failure_artifact_inventory(out: Path, root: Path) -> list[dict[str, Any]]:
+    """Best-effort inventory that preserves unreadable and partial files explicitly."""
+    out, root = Path(out), Path(root)
+    if not out.exists():
+        return []
+    persisted_datasets: dict[str, str] = {}
+    registered_outputs: dict[str, str | None] = {}
+    manifest_path = out / "experiment_manifest.json"
+    if manifest_path.is_file():
+        try:
+            prior = json.loads(manifest_path.read_text(encoding="utf-8"))
+            for output in prior.get("outputs", []):
+                if output.get("path"):
+                    registered_outputs[output["path"]] = output.get("sha256")
+            for scenario in prior.get("scenarios", []):
+                for field in ("calibration_data", "test_data"):
+                    dataset = scenario.get(field)
+                    if dataset and dataset.get("path"):
+                        persisted_datasets[dataset["path"]] = dataset.get("file_sha256")
+            for event in prior.get("data_access_events", []):
+                if event.get("event") == "test_data_generated_and_persisted":
+                    if event.get("path"):
+                        persisted_datasets[event["path"]] = event.get("dataset_sha256")
+        except Exception:
+            pass
+    inventory = []
+    try:
+        paths = sorted(out.rglob("*"))
+    except Exception as exc:
+        return [{"path": _relative(out, root), "size_bytes": None, "sha256": None,
+                 "status": "artifact_inventory_traversal_failed",
+                 "error": f"{type(exc).__name__}: {exc}"}]
+
+    def absolute_key(value: str) -> str:
+        candidate = Path(value)
+        if not candidate.is_absolute():
+            candidate = root / candidate
+        return os.path.normcase(str(candidate.resolve()))
+
+    registered_by_abs = {absolute_key(name): digest for name, digest in registered_outputs.items()}
+    datasets_by_abs = {absolute_key(name): digest for name, digest in persisted_datasets.items()}
+    for path in paths:
+        if not path.is_file():
+            continue
+        row = {"path": _relative(path, root), "size_bytes": None, "sha256": None,
+               "status": "present_unverified"}
+        try:
+            row["size_bytes"] = path.stat().st_size
+            row["sha256"] = file_sha256(path)
+            if path.name == "experiment_manifest.json":
+                row["status"] = "manifest_pre_failure_snapshot_hash"
+            elif path.name.endswith(".tmp") or ".tmp" in path.name:
+                row["status"] = "incomplete_temporary_artifact"
+            elif absolute_key(str(path)) in datasets_by_abs:
+                expected_hash = datasets_by_abs[absolute_key(str(path))]
+                row["status"] = ("verified_dataset_archive" if expected_hash == row["sha256"]
+                                 else "dataset_archive_hash_mismatch")
+            elif absolute_key(str(path)) in registered_by_abs:
+                expected_hash = registered_by_abs[absolute_key(str(path))]
+                row["status"] = ("previously_registered_output" if expected_hash == row["sha256"]
+                                 else "registered_output_hash_mismatch")
+            elif path.suffix == ".npz":
+                row["status"] = "incomplete_or_unregistered_archive"
+            elif path.name != "experiment_manifest.json":
+                row["status"] = "unregistered_or_incomplete_output"
+            else:
+                row["status"] = "readable_hash_recorded_completion_unverified"
+        except Exception as exc:
+            row["status"] = "unreadable_or_incomplete"
+            row["error"] = f"{type(exc).__name__}: {exc}"
+        inventory.append(row)
+    return inventory
+
+
+def _record_failure(manifest: dict, manifest_path: Path, exc: Exception, *, stage: str,
+                    root: Path = ROOT) -> None:
+    """Fail closed and durably record the error plus all discoverable artifacts."""
+    prior_state = manifest["status"]["current"]
+    if prior_state != "failed":
+        _transition(manifest, "failed", detail=f"{type(exc).__name__}: {exc}",
+                    test_data_accessed=manifest["status"].get("test_data_accessed", False))
+    artifacts = _failure_artifact_inventory(Path(manifest_path).parent, root)
+    manifest["failure"] = {
+        "stage": stage or prior_state, "exception_type": type(exc).__name__, "message": str(exc),
+        "at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "artifact_inventory": artifacts,
+        "recovery_policy": "fail closed: do not resume or overwrite; inspect/archive this failed run and start a fresh run directory",
+    }
+    _atomic_json(manifest_path, manifest)
+
+
 def _run_experiment(root: Path = ROOT, out: Path = OUT) -> None:
     root, out = Path(root), Path(out)
     if out.exists() and any(out.iterdir()):
         existing = list(out.iterdir())
         if len(existing) != 1 or existing[0].name != "preflight_plan.json":
-            raise FileExistsError(f"refusing to overwrite existing Stage 10 experiment output: {out}")
+            status_path = out / "experiment_manifest.json"
+            state = None
+            if status_path.is_file():
+                try:
+                    state = json.loads(status_path.read_text(encoding="utf-8")).get("status", {}).get("current")
+                except Exception:
+                    state = "unreadable_manifest"
+            raise FileExistsError(
+                f"refusing automatic resume/overwrite of existing Stage 10 output {out} "
+                f"(state={state!r}); inspect/archive it before starting a fresh run")
     plan = build_preflight(root)
     preflight_path = out / "preflight_plan.json"
     if preflight_path.is_file() and json.loads(preflight_path.read_text(encoding="utf-8")) != plan:
@@ -807,9 +1089,9 @@ def _run_experiment(root: Path = ROOT, out: Path = OUT) -> None:
             for rec in cp_by_seed.values():
                 for checkpoint in rec:
                     cfg = checkpoint["configuration"]
-                    model = _model_from_config(cfg)
-                    payload = torch.load(root / checkpoint["checkpoint_path"], map_location="cpu", weights_only=False)
-                    model.load_state_dict(payload["model_state_dict"], strict=True)
+                    model, _ = _load_policy_model(
+                        checkpoint, root=root, manifest=manifest,
+                        manifest_path=out / "experiment_manifest.json", scenario_id=sid)
                     delta = _predict(model, S, V)
                     strategy_positions.append(({
                         "strategy_id": (checkpoint["policy_id"] if checkpoint["policy_id"] == "frictionless_baseline"
@@ -884,11 +1166,9 @@ def _run_experiment(root: Path = ROOT, out: Path = OUT) -> None:
         # Manifest is atomically finalized last; it inventories all other outputs.
         _atomic_json(out / "experiment_manifest.json", manifest)
     except Exception as exc:
-        old = manifest["status"]["current"]
-        if "failed" in _ALLOWED_TRANSITIONS.get(old, set()):
-            _transition(manifest, "failed", detail=f"{type(exc).__name__}: {exc}",
-                        test_data_accessed=manifest["status"].get("test_data_accessed", False))
-            _atomic_json(out / "experiment_manifest.json", manifest)
+        if manifest["status"]["current"] != "failed":
+            _record_failure(manifest, out / "experiment_manifest.json", exc,
+                            stage=manifest["status"]["current"], root=root)
         raise
 
 
