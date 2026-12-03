@@ -180,8 +180,8 @@ def build_grid(params,n_steps,*,x_range,v_range,n_x=41,n_v=41,cache_dir="checkpo
     if method!="linear": raise ValueError("only validated linear interpolation is supported")
     T=float(params["T"]); h=_params_dict(params); K=float(params.get("K",params.get("strike",100)))
     payoff=params.get("payoff","call")
-    strikes=(K,) if payoff=="call" else (float(params["K1"]),float(params["K2"]))
     if payoff not in ("call","call_spread"): raise ValueError("payoff must be call or call_spread")
+    strikes=(K,) if payoff=="call" else (float(params["K1"]),float(params["K2"]))
     xmin,xmax=map(float,x_range); vmin,vmax=map(float,v_range)
     if xmin>=xmax or vmin<0 or vmax<=vmin: raise ValueError("invalid training state ranges")
     margin=.05*(xmax-xmin); xmin-=margin; xmax+=margin; vmax*=1.25

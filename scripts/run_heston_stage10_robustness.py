@@ -14,6 +14,7 @@ import io
 import json
 import os
 import platform
+import re
 import subprocess
 import sys
 import time
@@ -44,9 +45,10 @@ STAGE9B = ROOT / "results/heston_stage9/phase_b_regularization"
 STAGE9D = ROOT / "results/heston_stage9/phase_d_cost_aware_training"
 OUT = ROOT / "results/heston_stage10/market_parameter_robustness"
 HISTORICAL_PREFLIGHT_FILENAME = "preflight_plan.json"
-CURRENT_PREFLIGHT_FILENAME = "preflight_plan_a5e8566.json"
-CURRENT_PREFLIGHT_SHA_FILENAME = f"{CURRENT_PREFLIGHT_FILENAME}.sha256"
-PREFLIGHT_SCHEMA_VERSION = "deephedge.stage10.plan.v2"
+LEGACY_PREFLIGHT_FILENAME = "preflight_plan_a5e8566.json"
+LEGACY_PREFLIGHT_SHA_FILENAME = f"{LEGACY_PREFLIGHT_FILENAME}.sha256"
+PREFLIGHT_FILENAME_PREFIX = "preflight_plan_"
+PREFLIGHT_SCHEMA_VERSION = "deephedge.stage10.plan.v3"
 SEEDS = (314159, 271828, 161803, 8675309, 20261130)
 TRAINING_EPS = (0.0005, 0.001, 0.0025)
 EVALUATION_EPS = TRAINING_EPS
@@ -524,7 +526,7 @@ def scenario_parameters(scenario: dict) -> dict[str, Any]:
     return {"scenario_id": scenario["scenario_id"], "factor": scenario["factor"],
             **COMMON, "heston": {"alpha": float(scenario["alpha"]), "b": COMMON["b"],
                                 "rho": float(scenario["rho"]), "sigma": float(scenario["sigma"]),
-                                "v0": COMMON["v0"]}, "payoff": "european_call"}
+                                "v0": COMMON["v0"]}, "payoff": "call"}
 
 
 def _scenario_rng(root_seed: int, scenario_index: int, role: str) -> tuple[np.random.Generator, dict]:
@@ -681,8 +683,10 @@ def build_preflight(root: Path = ROOT) -> dict[str, Any]:
     freeze = root / "results/heston_stage9/phase_d_cost_aware_training/all_training_checkpoints_frozen.json"
     scenarios = [scenario_parameters(s) for s in SCENARIOS]
     git = _git_revision(root)
+    code_revision = {"git_commit": git["commit"], "source_sha256": _code_revision(root)}
+    code_revision["revision_id"] = _preflight_revision_id(code_revision)
     return {"schema_version": PREFLIGHT_SCHEMA_VERSION,
-            "code_revision": {"git_commit": git["commit"], "source_sha256": _code_revision(root)},
+            "code_revision": code_revision,
             "checkpoint_count": len(checkpoints),
             "checkpoints": checkpoints, "stage9d_freeze_manifest": {
                 "path": _relative(freeze, root), "sha256": file_sha256(freeze)},
@@ -691,11 +695,32 @@ def build_preflight(root: Path = ROOT) -> dict[str, Any]:
             "simulation_started": False, "test_data_accessed": False}
 
 
-def _plan_paths(out: Path) -> tuple[Path, Path, Path]:
+def _preflight_revision_id(code_revision: dict[str, Any]) -> str:
+    identity = {key: value for key, value in code_revision.items() if key != "revision_id"}
+    return canonical_sha256(identity)[:12]
+
+
+def _current_preflight_filename(plan: dict) -> str:
+    code_revision = plan.get("code_revision")
+    if not isinstance(code_revision, dict):
+        raise ValueError("preflight plan lacks code revision metadata")
+    revision_id = code_revision.get("revision_id")
+    if not revision_id or revision_id != _preflight_revision_id(code_revision):
+        raise ValueError("preflight plan revision id does not match its code revision")
+    return f"{PREFLIGHT_FILENAME_PREFIX}{revision_id}.json"
+
+
+def _plan_paths(out: Path, plan: dict) -> tuple[Path, Path, Path]:
     out = Path(out)
-    return (out / HISTORICAL_PREFLIGHT_FILENAME,
-            out / CURRENT_PREFLIGHT_FILENAME,
-            out / CURRENT_PREFLIGHT_SHA_FILENAME)
+    filename = _current_preflight_filename(plan)
+    return out / HISTORICAL_PREFLIGHT_FILENAME, out / filename, out / f"{filename}.sha256"
+
+
+def _is_known_preflight_artifact(name: str) -> bool:
+    if name in {HISTORICAL_PREFLIGHT_FILENAME, LEGACY_PREFLIGHT_FILENAME,
+                LEGACY_PREFLIGHT_SHA_FILENAME}:
+        return True
+    return re.fullmatch(r"preflight_plan_[0-9a-f]{12}\.json(?:\.sha256)?", name) is not None
 
 
 def _plan_json_bytes(plan: dict) -> bytes:
@@ -704,7 +729,7 @@ def _plan_json_bytes(plan: dict) -> bytes:
 
 def _validate_current_preflight(plan: dict, out: Path, root: Path = ROOT) -> dict[str, Any]:
     """Validate the revision-bound plan and return its exact file identity."""
-    historical_path, current_path, digest_path = _plan_paths(out)
+    historical_path, current_path, digest_path = _plan_paths(out, plan)
     if not current_path.is_file():
         raise FileNotFoundError(
             f"current Stage 10 preflight plan is missing: {current_path}; "
@@ -725,7 +750,9 @@ def _validate_current_preflight(plan: dict, out: Path, root: Path = ROOT) -> dic
     if saved_plan.get("schema_version") != PREFLIGHT_SCHEMA_VERSION:
         raise ValueError("current Stage 10 preflight plan schema/version mismatch")
     code_revision = saved_plan.get("code_revision")
-    if not isinstance(code_revision, dict) or not code_revision.get("git_commit") or not code_revision.get("source_sha256"):
+    if (not isinstance(code_revision, dict) or not code_revision.get("git_commit")
+            or not code_revision.get("source_sha256")
+            or code_revision.get("revision_id") != _preflight_revision_id(code_revision)):
         raise ValueError("current Stage 10 preflight plan lacks code revision provenance")
     return {"path": _relative(current_path, root), "filename": current_path.name,
             "schema_version": saved_plan["schema_version"],
@@ -735,10 +762,9 @@ def _validate_current_preflight(plan: dict, out: Path, root: Path = ROOT) -> dic
 def _save_preflight(plan: dict, out: Path = OUT) -> dict[str, Any]:
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
-    historical_path, current_path, digest_path = _plan_paths(out)
-    allowed = {HISTORICAL_PREFLIGHT_FILENAME, CURRENT_PREFLIGHT_FILENAME,
-               CURRENT_PREFLIGHT_SHA_FILENAME}
-    unexpected = sorted(path.name for path in out.iterdir() if path.name not in allowed)
+    _, current_path, digest_path = _plan_paths(out, plan)
+    unexpected = sorted(path.name for path in out.iterdir()
+                        if not _is_known_preflight_artifact(path.name))
     if unexpected:
         raise FileExistsError(f"refusing to save a preflight plan into non-preflight Stage 10 output: {unexpected}")
     if current_path.exists() != digest_path.exists():
@@ -1055,9 +1081,7 @@ def _record_failure(manifest: dict, manifest_path: Path, exc: Exception, *, stag
 def _run_experiment(root: Path = ROOT, out: Path = OUT) -> None:
     root, out = Path(root), Path(out)
     if out.exists() and any(out.iterdir()):
-        allowed = {HISTORICAL_PREFLIGHT_FILENAME, CURRENT_PREFLIGHT_FILENAME,
-                   CURRENT_PREFLIGHT_SHA_FILENAME}
-        unexpected = [path for path in out.iterdir() if path.name not in allowed]
+        unexpected = [path for path in out.iterdir() if not _is_known_preflight_artifact(path.name)]
         if unexpected:
             status_path = out / "experiment_manifest.json"
             state = None
@@ -1237,14 +1261,16 @@ def main(argv: list[str] | None = None) -> None:
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--preflight", action="store_true", help="verify checkpoints and write a plan; no paths are generated")
     action.add_argument("--run", action="store_true", help="generate calibration/test paths and run the evaluation")
+    parser.add_argument("--output-dir", type=Path, default=OUT,
+                        help="Stage 10 output directory; use a new path to preserve a failed run")
     args = parser.parse_args(argv)
     if args.preflight:
         plan = build_preflight()
-        _save_preflight(plan)
+        _save_preflight(plan, args.output_dir)
         print(f"Preflight passed for {len(plan['checkpoints'])} checkpoints and {len(plan['scenarios'])} scenarios; no simulation performed.")
     else:
-        _run_experiment()
-        print(f"Stage 10 evaluation complete: {OUT / 'report.md'}")
+        _run_experiment(out=args.output_dir)
+        print(f"Stage 10 evaluation complete: {args.output_dir / 'report.md'}")
 
 
 if __name__ == "__main__":

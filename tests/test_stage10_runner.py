@@ -8,6 +8,9 @@ import numpy as np
 import pytest
 import torch
 import yaml
+from types import SimpleNamespace
+
+from deephedge.benchmarks import heston_delta_grid
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -57,6 +60,56 @@ def test_stage10_scenario_matrix_and_rng_streams_are_exact_and_distinct():
                 other_rng.integers(0, 2**32)}) == 3
     assert cal_meta["role"] == "calibration" and test_meta["role"] == "test"
     assert test_meta["scenario_index"] != other_meta["scenario_index"]
+
+
+def test_stage10_scenarios_use_grid_supported_call_payoff_name():
+    assert {stage10.scenario_parameters(scenario)["payoff"]
+            for scenario in stage10.SCENARIOS} == {"call"}
+
+
+def test_stage10_calibration_grid_passes_call_identifier_to_builder(tmp_path, monkeypatch):
+    scenario_params = stage10.scenario_parameters(stage10.SCENARIOS[0])
+    seen = {}
+    expected_heston = {key: float(scenario_params["heston"][key])
+                       for key in ("alpha", "b", "rho", "sigma")}
+
+    def fake_build_grid(params, n_steps, **kwargs):
+        seen["payoff"] = params["payoff"]
+        seen["params"] = params
+        assert "K1" not in params and "K2" not in params
+        assert n_steps == stage10.COMMON["n_steps"]
+        return SimpleNamespace(params=expected_heston)
+
+    monkeypatch.setattr(stage10, "build_grid", fake_build_grid)
+    calibration = {"S": np.array([[[99.0, 1.0], [101.0, 1.0]]]),
+                   "V": np.array([[0.04, 0.05]])}
+    stage10._calibration_grid(scenario_params, calibration, tmp_path)
+    assert seen["payoff"] == "call"
+
+
+def test_heston_grid_call_does_not_require_spread_strikes(tmp_path, monkeypatch):
+    monkeypatch.setattr(heston_delta_grid, "heston_greeks",
+                        lambda tau, spot, variance, *args: (
+                            np.full_like(np.asarray(spot, dtype=float), 0.5),
+                            np.full_like(np.asarray(spot, dtype=float), 0.01)))
+    params = {**stage10.scenario_parameters(stage10.SCENARIOS[0]), "K": 100.0}
+    params.pop("K1", None)
+    params.pop("K2", None)
+    grid = heston_delta_grid.build_grid(
+        params, 1, x_range=(-0.1, 0.1), v_range=(0.0, 0.1),
+        n_x=5, n_v=8, cache_dir=tmp_path / "grid", spacing="uniform")
+    assert grid.payoff == "call"
+    assert grid.strikes == (100.0,)
+
+
+def test_heston_grid_rejects_unsupported_payoff_before_spread_strike_lookup():
+    params = {"T": stage10.COMMON["T"], "K": 100.0,
+              "heston": {"alpha": 1.0, "b": .04, "rho": -.7, "sigma": 2.0},
+              "payoff": "european_call"}
+    with pytest.raises(ValueError, match="payoff must be call or call_spread"):
+        heston_delta_grid.build_grid(
+            params, 1, x_range=(-.1, .1), v_range=(0.0, .1),
+            n_x=5, n_v=8, cache_dir="unused-test-cache")
 
 
 def test_stage10_checkpoint_verification_checks_hash_config_seed_and_architecture(tmp_path):
@@ -156,9 +209,11 @@ def _synthetic_stage9b_lineage(tmp_path):
 
 
 def _synthetic_preflight_plan():
+    code_revision = {"git_commit": "a5e856618d190fa93cee2ff28d91c222dfe7edc9",
+                     "source_sha256": {"runner.py": "1" * 64}}
+    code_revision["revision_id"] = stage10._preflight_revision_id(code_revision)
     return {"schema_version": stage10.PREFLIGHT_SCHEMA_VERSION,
-            "code_revision": {"git_commit": "a5e856618d190fa93cee2ff28d91c222dfe7edc9",
-                              "source_sha256": {"runner.py": "1" * 64}},
+            "code_revision": code_revision,
             "checkpoint_count": 0, "checkpoints": [], "scenarios": [],
             "simulation_started": False, "test_data_accessed": False}
 
@@ -258,12 +313,11 @@ def test_stage10_versioned_preflight_creation_preserves_historical_plan(tmp_path
 
     plan = _synthetic_preflight_plan()
     identity = stage10._save_preflight(plan, out)
-    current_path = out / stage10.CURRENT_PREFLIGHT_FILENAME
-    digest_path = out / stage10.CURRENT_PREFLIGHT_SHA_FILENAME
+    _, current_path, digest_path = stage10._plan_paths(out, plan)
     assert historical_path.read_bytes() == historical_bytes
     assert json.loads(current_path.read_text(encoding="utf-8")) == plan
     assert stage10.hashlib.sha256(current_path.read_bytes()).hexdigest() == digest_path.read_text().strip()
-    assert identity["filename"] == stage10.CURRENT_PREFLIGHT_FILENAME
+    assert identity["filename"] == current_path.name
     assert identity["schema_version"] == stage10.PREFLIGHT_SCHEMA_VERSION
 
 
@@ -271,12 +325,38 @@ def test_stage10_repeated_identical_versioned_preflight_is_strict_and_idempotent
     out = tmp_path / "market_parameter_robustness"
     plan = _synthetic_preflight_plan()
     first_identity = stage10._save_preflight(plan, out)
-    plan_path = out / stage10.CURRENT_PREFLIGHT_FILENAME
-    digest_path = out / stage10.CURRENT_PREFLIGHT_SHA_FILENAME
+    _, plan_path, digest_path = stage10._plan_paths(out, plan)
     before = (plan_path.read_bytes(), digest_path.read_bytes())
     second_identity = stage10._save_preflight(plan, out)
     assert (plan_path.read_bytes(), digest_path.read_bytes()) == before
     assert second_identity == first_identity
+
+
+def test_stage10_each_code_revision_gets_its_own_preflight_filename(tmp_path):
+    out = tmp_path / "market_parameter_robustness"
+    old_plan = _synthetic_preflight_plan()
+    stage10._save_preflight(old_plan, out)
+    old_paths = stage10._plan_paths(out, old_plan)
+    old_bytes = (old_paths[1].read_bytes(), old_paths[2].read_bytes())
+
+    new_plan = _synthetic_preflight_plan()
+    new_plan["code_revision"]["source_sha256"]["runner.py"] = "2" * 64
+    new_plan["code_revision"]["revision_id"] = stage10._preflight_revision_id(new_plan["code_revision"])
+    stage10._save_preflight(new_plan, out)
+    new_paths = stage10._plan_paths(out, new_plan)
+    assert old_paths[1] != new_paths[1]
+    assert (old_paths[1].read_bytes(), old_paths[2].read_bytes()) == old_bytes
+    assert new_paths[1].is_file() and new_paths[2].is_file()
+
+
+def test_stage10_preflight_cli_accepts_a_fresh_output_directory(tmp_path, monkeypatch):
+    out = tmp_path / "fresh_stage10_run"
+    plan = _synthetic_preflight_plan()
+    monkeypatch.setattr(stage10, "build_preflight", lambda: plan)
+    stage10.main(["--preflight", "--output-dir", str(out)])
+    _, plan_path, digest_path = stage10._plan_paths(out, plan)
+    assert plan_path.is_file() and digest_path.is_file()
+    assert not (out / "experiment_manifest.json").exists()
 
 
 def test_stage10_versioned_preflight_refuses_changed_current_field(tmp_path):
@@ -298,7 +378,8 @@ def test_stage10_run_mode_requires_current_plan_and_valid_digest(tmp_path, monke
     monkeypatch.setattr(stage10, "build_preflight", lambda root: plan)
     if problem == "bad_hash":
         stage10._save_preflight(plan, out)
-        (out / stage10.CURRENT_PREFLIGHT_SHA_FILENAME).write_text("0" * 64 + "\n")
+        _, _, digest_path = stage10._plan_paths(out, plan)
+        digest_path.write_text("0" * 64 + "\n")
         expected = "SHA-256 mismatch"
     else:
         expected = "current Stage 10 preflight plan is missing"
@@ -312,10 +393,12 @@ def test_stage10_run_mode_requires_current_plan_and_valid_digest(tmp_path, monke
 def test_stage10_run_manifest_records_exact_preflight_identity(tmp_path, monkeypatch):
     freeze_path = tmp_path / "freeze.json"
     freeze_path.write_text("{}", encoding="utf-8")
-    identity = {"path": "results/heston_stage10/market_parameter_robustness/preflight_plan_a5e8566.json",
-                "filename": stage10.CURRENT_PREFLIGHT_FILENAME,
+    plan = _synthetic_preflight_plan()
+    plan_filename = stage10._current_preflight_filename(plan)
+    identity = {"path": f"results/heston_stage10/market_parameter_robustness/{plan_filename}",
+                "filename": plan_filename,
                 "schema_version": stage10.PREFLIGHT_SCHEMA_VERSION,
-                "code_revision": _synthetic_preflight_plan()["code_revision"],
+                "code_revision": plan["code_revision"],
                 "sha256": "a" * 64}
     monkeypatch.setattr(stage10, "_git_revision", lambda root: {
         "commit": "a5e856618d190fa93cee2ff28d91c222dfe7edc9", "worktree_clean": True,
