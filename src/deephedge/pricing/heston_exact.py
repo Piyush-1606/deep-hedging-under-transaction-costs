@@ -18,12 +18,15 @@ zero-rate call is ``s*P1 - K*P2``, where
     P1 = 1/2 + (1/pi) integral_0^inf Re[e^(-iu log K)*phi(u-i)/(iu*s)] du
     P2 = 1/2 + (1/pi) integral_0^inf Re[e^(-iu log K)*phi(u)/(iu)] du.
 
-Both probabilities and their sensitivities use composite Gauss–Legendre
-panels. The upper limit is found from a geometric scan of the normalized CF
-until both probability CF magnitudes remain below 1e-12 (maximum scan limit
-1e6; failure is explicit). This avoids QUADPACK exhausting its subdivision
-budget on the slowly decaying short-tenor/low-variance tail. If vol-of-vol
-vanishes, variance follows its deterministic CIR limit, which gives an exact
+Both probabilities and their sensitivities use composite Gauss-Legendre
+panels. Automatic integration starts from a parameter-aware persistent CF
+envelope crossing and expands the frequency range, reusing completed panels,
+until successive price, stock-delta and variance-derivative estimates all
+meet explicit absolute-plus-relative tolerances. This is a numerical
+convergence criterion, not a rigorous infinite-tail bound. A documented
+maximum cutoff and expansion count produce an explicit error when convergence
+is not established. If vol-of-vol vanishes, variance follows its deterministic
+CIR limit, which gives an exact
 Black–Scholes price with integrated variance
 ``b*tau + (v-b)*(1-exp(-alpha*tau))/alpha``.
 """

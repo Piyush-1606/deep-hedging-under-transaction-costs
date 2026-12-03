@@ -9,18 +9,21 @@ from __future__ import annotations
 import numpy as np
 
 from deephedge.pricing.heston_fourier import (
+    DEFAULT_MAX_U,
     fourier_call_greeks,
     little_trap_coeff as _coeff,
 )
 
 
 def heston_greeks(tau,s,v,K,alpha,b,rho,sigma,*,order=None,u_max=None,
-                  chunk_size=32,panel_width=4.0,max_u=1e6):
+                  chunk_size=32,panel_width=4.0,max_u=DEFAULT_MAX_U):
     """Return ``(dU/ds, dU/dv)`` for broadcastable arrays.
 
-    ``order`` is the Gauss–Legendre order per composite panel (default 8),
+    ``order`` is the Gauss-Legendre order per composite panel (default 8),
     retained as an alias for compatibility with the former API. ``u_max``
-    overrides the tail-selected limit for convergence diagnostics. Inputs are
+    requests a finite-cutoff diagnostic evaluation. Without it, the shared
+    Fourier routine expands the range until price and both sensitivities meet
+    its documented absolute-plus-relative convergence criteria. Inputs are
     grouped by identical (tau,v), and x projection is chunked.
     """
     tau,s,v=np.broadcast_arrays(np.asarray(tau,float),np.asarray(s,float),np.asarray(v,float))
