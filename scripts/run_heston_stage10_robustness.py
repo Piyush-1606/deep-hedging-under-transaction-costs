@@ -43,6 +43,10 @@ ROOT = Path(__file__).resolve().parents[1]
 STAGE9B = ROOT / "results/heston_stage9/phase_b_regularization"
 STAGE9D = ROOT / "results/heston_stage9/phase_d_cost_aware_training"
 OUT = ROOT / "results/heston_stage10/market_parameter_robustness"
+HISTORICAL_PREFLIGHT_FILENAME = "preflight_plan.json"
+CURRENT_PREFLIGHT_FILENAME = "preflight_plan_a5e8566.json"
+CURRENT_PREFLIGHT_SHA_FILENAME = f"{CURRENT_PREFLIGHT_FILENAME}.sha256"
+PREFLIGHT_SCHEMA_VERSION = "deephedge.stage10.plan.v2"
 SEEDS = (314159, 271828, 161803, 8675309, 20261130)
 TRAINING_EPS = (0.0005, 0.001, 0.0025)
 EVALUATION_EPS = TRAINING_EPS
@@ -615,13 +619,15 @@ def _verify_test_generation_prerequisites(manifest: dict, manifest_path: Path) -
             raise RuntimeError(f"persisted {field} differs from the current in-memory provenance record")
 
 
-def _new_manifest(checkpoints: list[dict], freeze_path: Path, root: Path, out: Path) -> dict:
+def _new_manifest(checkpoints: list[dict], freeze_path: Path, root: Path, out: Path,
+                  preflight_plan: dict[str, Any]) -> dict:
     git = _git_revision(root)
     return {
         "schema_version": "deephedge.stage10.evaluation.v1",
         "experiment_id": "heston_stage10_market_parameter_robustness",
         "created_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "git": git, "code_revision": _code_revision(root),
+        "preflight_plan": preflight_plan,
         "reproducibility": {"reproducible_source_snapshot": bool(git["worktree_clean"]),
                             "dirty_worktree_diff_sha256": git["worktree_diff_sha256"]},
         "stage9d_freeze_manifest": {"path": _relative(freeze_path, root),
@@ -674,7 +680,10 @@ def build_preflight(root: Path = ROOT) -> dict[str, Any]:
     checkpoints = validate_checkpoint_inventory(root)
     freeze = root / "results/heston_stage9/phase_d_cost_aware_training/all_training_checkpoints_frozen.json"
     scenarios = [scenario_parameters(s) for s in SCENARIOS]
-    return {"schema_version": "deephedge.stage10.plan.v1", "checkpoint_count": len(checkpoints),
+    git = _git_revision(root)
+    return {"schema_version": PREFLIGHT_SCHEMA_VERSION,
+            "code_revision": {"git_commit": git["commit"], "source_sha256": _code_revision(root)},
+            "checkpoint_count": len(checkpoints),
             "checkpoints": checkpoints, "stage9d_freeze_manifest": {
                 "path": _relative(freeze, root), "sha256": file_sha256(freeze)},
             "scenarios": scenarios, "evaluation_cost_levels": list(EVALUATION_EPS),
@@ -682,17 +691,68 @@ def build_preflight(root: Path = ROOT) -> dict[str, Any]:
             "simulation_started": False, "test_data_accessed": False}
 
 
-def _save_preflight(plan: dict, out: Path = OUT) -> None:
+def _plan_paths(out: Path) -> tuple[Path, Path, Path]:
     out = Path(out)
-    if out.exists() and any(out.iterdir()):
-        existing = list(out.iterdir())
-        if len(existing) != 1 or existing[0].name != "preflight_plan.json":
-            raise FileExistsError(f"refusing to overwrite existing Stage 10 output: {out}")
-        if json.loads(existing[0].read_text(encoding="utf-8")) != plan:
-            raise ValueError("saved Stage 10 preflight plan differs; refusing to replace it")
-        return
+    return (out / HISTORICAL_PREFLIGHT_FILENAME,
+            out / CURRENT_PREFLIGHT_FILENAME,
+            out / CURRENT_PREFLIGHT_SHA_FILENAME)
+
+
+def _plan_json_bytes(plan: dict) -> bytes:
+    return (json.dumps(plan, indent=2, sort_keys=True) + "\n").encode("utf-8")
+
+
+def _validate_current_preflight(plan: dict, out: Path, root: Path = ROOT) -> dict[str, Any]:
+    """Validate the revision-bound plan and return its exact file identity."""
+    historical_path, current_path, digest_path = _plan_paths(out)
+    if not current_path.is_file():
+        raise FileNotFoundError(
+            f"current Stage 10 preflight plan is missing: {current_path}; "
+            f"historical {historical_path.name} is not a substitute")
+    if not digest_path.is_file():
+        raise FileNotFoundError(f"current Stage 10 preflight digest is missing: {digest_path}")
+    plan_bytes = current_path.read_bytes()
+    plan_sha = hashlib.sha256(plan_bytes).hexdigest()
+    expected_sha = digest_path.read_text(encoding="ascii").strip()
+    if not expected_sha or plan_sha != expected_sha:
+        raise ValueError(f"current Stage 10 preflight SHA-256 mismatch: {current_path}")
+    try:
+        saved_plan = json.loads(plan_bytes)
+    except Exception as exc:
+        raise ValueError(f"current Stage 10 preflight plan is not valid JSON: {current_path}") from exc
+    if saved_plan != plan:
+        raise ValueError("current Stage 10 preflight plan differs from the validated inventory")
+    if saved_plan.get("schema_version") != PREFLIGHT_SCHEMA_VERSION:
+        raise ValueError("current Stage 10 preflight plan schema/version mismatch")
+    code_revision = saved_plan.get("code_revision")
+    if not isinstance(code_revision, dict) or not code_revision.get("git_commit") or not code_revision.get("source_sha256"):
+        raise ValueError("current Stage 10 preflight plan lacks code revision provenance")
+    return {"path": _relative(current_path, root), "filename": current_path.name,
+            "schema_version": saved_plan["schema_version"],
+            "code_revision": code_revision, "sha256": plan_sha}
+
+
+def _save_preflight(plan: dict, out: Path = OUT) -> dict[str, Any]:
+    out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
-    _atomic_json(out / "preflight_plan.json", plan)
+    historical_path, current_path, digest_path = _plan_paths(out)
+    allowed = {HISTORICAL_PREFLIGHT_FILENAME, CURRENT_PREFLIGHT_FILENAME,
+               CURRENT_PREFLIGHT_SHA_FILENAME}
+    unexpected = sorted(path.name for path in out.iterdir() if path.name not in allowed)
+    if unexpected:
+        raise FileExistsError(f"refusing to save a preflight plan into non-preflight Stage 10 output: {unexpected}")
+    if current_path.exists() != digest_path.exists():
+        raise FileExistsError(
+            "current Stage 10 preflight plan and digest are incomplete; inspect them before retrying")
+    if current_path.exists():
+        return _validate_current_preflight(plan, out)
+
+    # The old v1 plan is an immutable historical record. Do not parse, rewrite,
+    # rename, or use it as a fallback for this revision-bound plan.
+    plan_bytes = _plan_json_bytes(plan)
+    _atomic_bytes(current_path, plan_bytes)
+    _atomic_bytes(digest_path, (hashlib.sha256(plan_bytes).hexdigest() + "\n").encode("ascii"))
+    return _validate_current_preflight(plan, out)
 
 
 def _predict(model: DeepHedge, S: np.ndarray, V: np.ndarray, batch: int = 512) -> np.ndarray:
@@ -995,8 +1055,10 @@ def _record_failure(manifest: dict, manifest_path: Path, exc: Exception, *, stag
 def _run_experiment(root: Path = ROOT, out: Path = OUT) -> None:
     root, out = Path(root), Path(out)
     if out.exists() and any(out.iterdir()):
-        existing = list(out.iterdir())
-        if len(existing) != 1 or existing[0].name != "preflight_plan.json":
+        allowed = {HISTORICAL_PREFLIGHT_FILENAME, CURRENT_PREFLIGHT_FILENAME,
+                   CURRENT_PREFLIGHT_SHA_FILENAME}
+        unexpected = [path for path in out.iterdir() if path.name not in allowed]
+        if unexpected:
             status_path = out / "experiment_manifest.json"
             state = None
             if status_path.is_file():
@@ -1008,12 +1070,10 @@ def _run_experiment(root: Path = ROOT, out: Path = OUT) -> None:
                 f"refusing automatic resume/overwrite of existing Stage 10 output {out} "
                 f"(state={state!r}); inspect/archive it before starting a fresh run")
     plan = build_preflight(root)
-    preflight_path = out / "preflight_plan.json"
-    if preflight_path.is_file() and json.loads(preflight_path.read_text(encoding="utf-8")) != plan:
-        raise ValueError("saved Stage 10 preflight plan differs from current checkpoint inventory")
+    preflight_identity = _validate_current_preflight(plan, out, root)
     checkpoints = plan["checkpoints"]
     freeze_path = root / plan["stage9d_freeze_manifest"]["path"]
-    manifest = _new_manifest(checkpoints, freeze_path, root, out)
+    manifest = _new_manifest(checkpoints, freeze_path, root, out, preflight_identity)
     out.mkdir(parents=True, exist_ok=True)
     _atomic_json(out / "experiment_manifest.json", manifest)
     try:
@@ -1178,8 +1238,8 @@ def main(argv: list[str] | None = None) -> None:
     action.add_argument("--preflight", action="store_true", help="verify checkpoints and write a plan; no paths are generated")
     action.add_argument("--run", action="store_true", help="generate calibration/test paths and run the evaluation")
     args = parser.parse_args(argv)
-    plan = build_preflight()
     if args.preflight:
+        plan = build_preflight()
         _save_preflight(plan)
         print(f"Preflight passed for {len(plan['checkpoints'])} checkpoints and {len(plan['scenarios'])} scenarios; no simulation performed.")
     else:

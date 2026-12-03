@@ -155,6 +155,14 @@ def _synthetic_stage9b_lineage(tmp_path):
     return record, selection_path, history_path
 
 
+def _synthetic_preflight_plan():
+    return {"schema_version": stage10.PREFLIGHT_SCHEMA_VERSION,
+            "code_revision": {"git_commit": "a5e856618d190fa93cee2ff28d91c222dfe7edc9",
+                              "source_sha256": {"runner.py": "1" * 64}},
+            "checkpoint_count": 0, "checkpoints": [], "scenarios": [],
+            "simulation_started": False, "test_data_accessed": False}
+
+
 def test_stage10_valid_stage9d_lineage_passes(tmp_path):
     record, _, _, _ = _synthetic_stage9d_lineage(tmp_path)
     stage10._verify_checkpoint_selection_lineage(record, tmp_path)
@@ -239,6 +247,82 @@ def test_stage10_stage9b_lineage_rejects_selected_iteration_mismatch(tmp_path):
     record["selection_record"]["training_history_selected_iteration"] = 5
     with pytest.raises(ValueError, match="selection iteration differs"):
         stage10._verify_checkpoint_selection_lineage(record, tmp_path)
+
+
+def test_stage10_versioned_preflight_creation_preserves_historical_plan(tmp_path):
+    out = tmp_path / "market_parameter_robustness"
+    out.mkdir()
+    historical_path = out / stage10.HISTORICAL_PREFLIGHT_FILENAME
+    historical_bytes = b'{"schema_version":"deephedge.stage10.plan.v1"}\n'
+    historical_path.write_bytes(historical_bytes)
+
+    plan = _synthetic_preflight_plan()
+    identity = stage10._save_preflight(plan, out)
+    current_path = out / stage10.CURRENT_PREFLIGHT_FILENAME
+    digest_path = out / stage10.CURRENT_PREFLIGHT_SHA_FILENAME
+    assert historical_path.read_bytes() == historical_bytes
+    assert json.loads(current_path.read_text(encoding="utf-8")) == plan
+    assert stage10.hashlib.sha256(current_path.read_bytes()).hexdigest() == digest_path.read_text().strip()
+    assert identity["filename"] == stage10.CURRENT_PREFLIGHT_FILENAME
+    assert identity["schema_version"] == stage10.PREFLIGHT_SCHEMA_VERSION
+
+
+def test_stage10_repeated_identical_versioned_preflight_is_strict_and_idempotent(tmp_path):
+    out = tmp_path / "market_parameter_robustness"
+    plan = _synthetic_preflight_plan()
+    first_identity = stage10._save_preflight(plan, out)
+    plan_path = out / stage10.CURRENT_PREFLIGHT_FILENAME
+    digest_path = out / stage10.CURRENT_PREFLIGHT_SHA_FILENAME
+    before = (plan_path.read_bytes(), digest_path.read_bytes())
+    second_identity = stage10._save_preflight(plan, out)
+    assert (plan_path.read_bytes(), digest_path.read_bytes()) == before
+    assert second_identity == first_identity
+
+
+def test_stage10_versioned_preflight_refuses_changed_current_field(tmp_path):
+    out = tmp_path / "market_parameter_robustness"
+    plan = _synthetic_preflight_plan()
+    stage10._save_preflight(plan, out)
+    changed = {**plan, "checkpoint_count": 1}
+    with pytest.raises(ValueError, match="differs from the validated inventory"):
+        stage10._save_preflight(changed, out)
+
+
+@pytest.mark.parametrize("problem", ["missing", "bad_hash"])
+def test_stage10_run_mode_requires_current_plan_and_valid_digest(tmp_path, monkeypatch, problem):
+    out = tmp_path / "market_parameter_robustness"
+    out.mkdir()
+    historical = out / stage10.HISTORICAL_PREFLIGHT_FILENAME
+    historical.write_bytes(b'{"schema_version":"deephedge.stage10.plan.v1"}\n')
+    plan = _synthetic_preflight_plan()
+    monkeypatch.setattr(stage10, "build_preflight", lambda root: plan)
+    if problem == "bad_hash":
+        stage10._save_preflight(plan, out)
+        (out / stage10.CURRENT_PREFLIGHT_SHA_FILENAME).write_text("0" * 64 + "\n")
+        expected = "SHA-256 mismatch"
+    else:
+        expected = "current Stage 10 preflight plan is missing"
+    monkeypatch.setattr(stage10, "_new_manifest",
+                        lambda *a, **k: pytest.fail("run must stop before creating its manifest"))
+    with pytest.raises((FileNotFoundError, ValueError), match=expected):
+        stage10._run_experiment(root=tmp_path, out=out)
+    assert not (out / "experiment_manifest.json").exists()
+
+
+def test_stage10_run_manifest_records_exact_preflight_identity(tmp_path, monkeypatch):
+    freeze_path = tmp_path / "freeze.json"
+    freeze_path.write_text("{}", encoding="utf-8")
+    identity = {"path": "results/heston_stage10/market_parameter_robustness/preflight_plan_a5e8566.json",
+                "filename": stage10.CURRENT_PREFLIGHT_FILENAME,
+                "schema_version": stage10.PREFLIGHT_SCHEMA_VERSION,
+                "code_revision": _synthetic_preflight_plan()["code_revision"],
+                "sha256": "a" * 64}
+    monkeypatch.setattr(stage10, "_git_revision", lambda root: {
+        "commit": "a5e856618d190fa93cee2ff28d91c222dfe7edc9", "worktree_clean": True,
+        "status_porcelain": "", "worktree_diff_sha256": None})
+    monkeypatch.setattr(stage10, "_code_revision", lambda root: {"runner.py": "1" * 64})
+    manifest = stage10._new_manifest([], freeze_path, tmp_path, tmp_path, identity)
+    assert manifest["preflight_plan"] == identity
 
 
 def test_stage10_checkpoint_hash_rechecked_immediately_before_load(tmp_path, monkeypatch):
